@@ -59,6 +59,41 @@ void main() {
     expect(find.byKey(const Key('小屏顶部操作区')), findsOneWidget);
   });
 
+  testWidgets('早教子页面使用常驻三段玻璃导航并将视频数量放在标题下方', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final viewModel = HomeViewModel(
+      repository: _FixedVideoRepository([
+        for (var index = 1; index <= 8; index++)
+          _video('$index', '第 $index 课', folderPath: '分类 $index'),
+      ]),
+    );
+    await viewModel.loadInitial();
+
+    await tester.pumpWidget(_TestApp(viewModel: viewModel, showBackButton: true));
+    await tester.pump();
+
+    expect(find.byKey(const Key('菠萝早教常驻标题栏')), findsOneWidget);
+    expect(find.byKey(const Key('菠萝早教液态玻璃标题组')), findsOneWidget);
+    expect(find.byKey(const Key('菠萝早教返回玻璃按钮')), findsOneWidget);
+    expect(find.byKey(const Key('菠萝早教液态玻璃标题容器')), findsOneWidget);
+    expect(find.byKey(const Key('菠萝早教刷新玻璃按钮')), findsOneWidget);
+    expect(find.byKey(const Key('菠萝早教玻璃光场')), findsOneWidget);
+
+    final titleRect = tester.getRect(find.byKey(const Key('菠萝早教子页面标题')));
+    final countRect = tester.getRect(find.byKey(const Key('首页视频总数')));
+    expect(countRect.top, greaterThanOrEqualTo(titleRect.bottom));
+
+    final beforeScroll = tester.getCenter(find.byKey(const Key('菠萝早教返回首页按钮')));
+    await tester.drag(find.byKey(const Key('首页滚动区域')), const Offset(0, -620));
+    await tester.pumpAndSettle();
+    final afterScroll = tester.getCenter(find.byKey(const Key('菠萝早教返回首页按钮')));
+    expect(afterScroll.dy, closeTo(beforeScroll.dy, 0.01));
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('小屏首页使用紧凑统计栏并将分类数量放到名称下方', (tester) async {
     const folderName = '佩奇教你说英语 幼儿早教英语启蒙动画（全23集）【中英双语】';
     tester.view.physicalSize = const Size(390, 844);
@@ -204,16 +239,22 @@ class _TestApp extends StatelessWidget {
   const _TestApp({
     required this.viewModel,
     this.factory = const _UnusedPlaybackControllerFactory(),
+    this.showBackButton = false,
   });
 
   final HomeViewModel viewModel;
   final PlaybackControllerFactory factory;
+  final bool showBackButton;
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
       theme: AppTheme.light,
-      home: HomePage(viewModel: viewModel, playbackControllerFactory: factory),
+      home: HomePage(
+        viewModel: viewModel,
+        playbackControllerFactory: factory,
+        showBackButton: showBackButton,
+      ),
     );
   }
 }

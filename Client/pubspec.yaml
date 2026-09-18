@@ -1,16 +1,19 @@
 name: bobo_learning
 description: 菠萝乐园儿童内容客户端
 publish_to: none
-version: 0.2.11+13
+version: 0.3.12+28
 
 environment:
-  sdk: ^3.13.2
+  sdk: ^3.13.3
+  flutter: ">=3.47.4"
 
 dependencies:
   cupertino_icons: ^1.0.8
   flutter:
     sdk: flutter
   http: ^1.6.0
+  liquid_glass_widgets: ^1.6.0
+  shared_preferences: ^2.5.5
   video_player: ^2.14.0
   web: ^1.1.1
 

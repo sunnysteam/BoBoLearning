@@ -5,10 +5,15 @@ services:
     build:
       context: .
       dockerfile: Service/Dockerfile
-    image: bobo-learning-service:0.2.5
+    image: bobo-learning-service:0.3.6
     ports:
       - "${BOBO_API_PORT:-5171}:8080"
     volumes:
+      - type: bind
+        source: ${BOBO_DATA_HOST_PATH:-./Service/data}
+        target: /app/data
+        bind:
+          create_host_path: false
       - type: bind
         source: ${BOBO_MEDIA_HOST_PATH:-./Service/media}
         target: /app/media
@@ -33,8 +38,18 @@ services:
         target: /app/baidu-auth
         bind:
           create_host_path: false
+      - type: bind
+        source: ${BOBO_QUARK_AUTH_HOST_PATH:-./Service/quark-auth}
+        target: /app/quark-auth
+        bind:
+          create_host_path: false
     environment:
       BOBO_BIND: 0.0.0.0:8080
+      BOBO_DATABASE_PATH: /app/data/bobo.db
+      BOBO_INITIAL_USERNAME: ${BOBO_INITIAL_USERNAME:-yxb}
+      BOBO_INITIAL_PASSWORD: ${BOBO_INITIAL_PASSWORD:?请在 .env 中设置初始用户密码}
+      BOBO_SESSION_DAYS: ${BOBO_SESSION_DAYS:-180}
+      BOBO_CORS_ORIGINS: ${BOBO_CORS_ORIGINS:-http://localhost:5170,http://127.0.0.1:5170}
       BOBO_MEDIA_DIR: /app/media
       BOBO_COVER_CACHE_DIR: /app/cover-cache
       BOBO_HLS_CACHE_DIR: /app/hls-cache
@@ -49,8 +64,20 @@ services:
       BOBO_BAIDU_ROOT_PATH: ${BOBO_BAIDU_ROOT_PATH:-/菠萝乐园}
       BOBO_BAIDU_TOKEN_PATH: /app/baidu-auth/token.json
       BOBO_BAIDU_CACHE_SECS: ${BOBO_BAIDU_CACHE_SECS:-60}
+      BOBO_BAIDU_LINK_CACHE_SECS: ${BOBO_BAIDU_LINK_CACHE_SECS:-300}
+      BOBO_BAIDU_RANGE_CACHE_SECS: ${BOBO_BAIDU_RANGE_CACHE_SECS:-120}
+      BOBO_BAIDU_RANGE_PREFETCH_BYTES: ${BOBO_BAIDU_RANGE_PREFETCH_BYTES:-4194304}
+      BOBO_BAIDU_RANGE_CACHE_MAX_BYTES: ${BOBO_BAIDU_RANGE_CACHE_MAX_BYTES:-67108864}
       BAIDU_NETDISK_APP_KEY: ${BAIDU_NETDISK_APP_KEY:-}
       BAIDU_NETDISK_SECRET_KEY: ${BAIDU_NETDISK_SECRET_KEY:-}
+      BOBO_QUARK_ENABLED: ${BOBO_QUARK_ENABLED:-false}
+      BOBO_QUARK_ROOT_PATH: ${BOBO_QUARK_ROOT_PATH:-/菠萝乐园}
+      BOBO_QUARK_COOKIE_PATH: /app/quark-auth/cookie.txt
+      BOBO_QUARK_CACHE_SECS: ${BOBO_QUARK_CACHE_SECS:-60}
+      BOBO_QUARK_LINK_CACHE_SECS: ${BOBO_QUARK_LINK_CACHE_SECS:-120}
+      BOBO_EDGE_RELAY_BASE_URL: ${BOBO_EDGE_RELAY_BASE_URL:-}
+      BOBO_EDGE_SHARED_SECRET: ${BOBO_EDGE_SHARED_SECRET:-}
+      BOBO_EDGE_TICKET_TTL_SECS: ${BOBO_EDGE_TICKET_TTL_SECS:-7200}
     restart: unless-stopped
     read_only: true
     tmpfs:
@@ -71,7 +98,7 @@ services:
       dockerfile: Client/Dockerfile
       args:
         API_BASE_URL: ${BOBO_PUBLIC_API_BASE_URL:-https://wx.jiayuntong.com:5172/server/}
-    image: bobo-learning-client:0.2.11
+    image: bobo-learning-client:0.3.12
     depends_on:
       service:
         condition: service_healthy

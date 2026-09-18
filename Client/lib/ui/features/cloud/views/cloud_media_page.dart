@@ -1,7 +1,9 @@
 import 'package:bobo_learning/domain/models/cloud_media_item.dart';
-import 'package:bobo_learning/domain/models/video_item.dart';
+import 'package:bobo_learning/domain/models/favorite_item.dart';
 import 'package:bobo_learning/ui/core/app_theme.dart';
 import 'package:bobo_learning/ui/core/playful_backdrop.dart';
+import 'package:bobo_learning/ui/core/split_glass_header.dart';
+import 'package:bobo_learning/ui/features/cloud/services/cloud_video_item.dart';
 import 'package:bobo_learning/ui/features/cloud/view_models/cloud_media_view_model.dart';
 import 'package:bobo_learning/ui/features/cloud/views/photo_viewer_page.dart';
 import 'package:bobo_learning/ui/features/home/widgets/video_card.dart';
@@ -120,24 +122,24 @@ class _CloudMediaPageState extends State<_CloudMediaPage> {
   }
 
   Future<void> _openVideo(int index) async {
-    final items = widget.viewModel.items
-        .map(
-          (item) => VideoItem(
-            id: 'baidu-${item.id}',
-            title: item.fileName,
-            coverUri: item.thumbnailUri,
-            streamUri: item.contentUri,
-          ),
-        )
-        .toList(growable: false);
+    final cloudItems = List<CloudMediaItem>.of(widget.viewModel.items, growable: false);
+    final items = cloudItems.map(createCloudVideoItem).toList(growable: false);
     final viewModel = PlayerViewModel(
       items: items,
       initialIndex: index,
       controllerFactory: widget.playbackControllerFactory!,
+      itemResolver: (itemIndex, _) =>
+          resolveCloudVideoItem(cloudItems[itemIndex], widget.viewModel.repository),
+      initializationTimeout: const Duration(seconds: 45),
     );
     await Navigator.of(context).push<void>(
       MaterialPageRoute<void>(
-        builder: (_) => PlayerPage(viewModel: viewModel, title: '菠萝视频'),
+        builder: (_) => PlayerPage(
+          viewModel: viewModel,
+          title: '菠萝视频',
+          favoriteCategory: FavoriteCategory.cloudVideo,
+          favoriteSource: cloudItems[index].source,
+        ),
       ),
     );
   }
@@ -155,42 +157,51 @@ class _CloudMediaPageState extends State<_CloudMediaPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       body: PlayfulBackdrop(
-        child: SafeArea(
-          bottom: false,
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              final sidePadding = constraints.maxWidth > 1240
-                  ? (constraints.maxWidth - 1180) / 2
-                  : constraints.maxWidth >= 720
-                  ? 32.0
-                  : 16.0;
-              return RefreshIndicator(
-                color: widget.accent,
-                onRefresh: widget.viewModel.refresh,
-                child: CustomScrollView(
-                  key: Key('${widget.title}滚动区域'),
-                  physics: const AlwaysScrollableScrollPhysics(parent: BouncingScrollPhysics()),
-                  slivers: [
-                    SliverPadding(
-                      padding: EdgeInsets.fromLTRB(sidePadding, 18, sidePadding, 22),
-                      sliver: SliverToBoxAdapter(
-                        child: _CloudHeader(
-                          title: widget.title,
-                          icon: widget.icon,
-                          accent: widget.accent,
-                          count: widget.viewModel.items.length,
-                          isRefreshing: widget.viewModel.isRefreshing,
-                          onRefresh: widget.viewModel.refresh,
+        child: Stack(
+          children: [
+            GlassHeaderLightField(key: const Key('云端列表玻璃光场'), accent: widget.accent),
+            SafeArea(
+              bottom: false,
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final sidePadding = constraints.maxWidth > 1240
+                      ? (constraints.maxWidth - 1180) / 2
+                      : constraints.maxWidth >= 720
+                      ? 32.0
+                      : 16.0;
+                  return RefreshIndicator(
+                    color: widget.accent,
+                    onRefresh: widget.viewModel.refresh,
+                    child: CustomScrollView(
+                      key: Key('${widget.title}滚动区域'),
+                      physics: const AlwaysScrollableScrollPhysics(parent: BouncingScrollPhysics()),
+                      slivers: [
+                        SliverPersistentHeader(
+                          pinned: true,
+                          delegate: PinnedGlassHeaderDelegate(
+                            child: Padding(
+                              padding: EdgeInsets.fromLTRB(sidePadding, 8, sidePadding, 14),
+                              child: SplitGlassHeader(
+                                key: Key('${widget.title}常驻标题栏'),
+                                title: widget.title,
+                                subtitle: '${widget.viewModel.items.length} 项 · 文件名倒序',
+                                accent: widget.accent,
+                                isRefreshing: widget.viewModel.isRefreshing,
+                                onBack: () => Navigator.of(context).pop(),
+                                onRefresh: widget.viewModel.refresh,
+                              ),
+                            ),
+                          ),
                         ),
-                      ),
+                        ..._buildContent(sidePadding),
+                        const SliverToBoxAdapter(child: SizedBox(height: 36)),
+                      ],
                     ),
-                    ..._buildContent(sidePadding),
-                    const SliverToBoxAdapter(child: SizedBox(height: 36)),
-                  ],
-                ),
-              );
-            },
-          ),
+                  );
+                },
+              ),
+            ),
+          ],
         ),
       ),
     );
@@ -205,7 +216,7 @@ class _CloudMediaPageState extends State<_CloudMediaPage> {
             key: Key('${widget.title}加载中'),
             icon: widget.icon,
             accent: widget.accent,
-            message: '正在从百度网盘取回内容…',
+            message: '正在从网盘取回内容…',
             loading: true,
           ),
         ),
@@ -251,13 +262,8 @@ class _CloudMediaPageState extends State<_CloudMediaPage> {
               final item = widget.viewModel.items[index];
               if (widget.isVideo) {
                 return VideoCard(
-                  key: ValueKey('baidu-${item.id}'),
-                  video: VideoItem(
-                    id: 'baidu-${item.id}',
-                    title: item.fileName,
-                    coverUri: item.thumbnailUri,
-                    streamUri: item.contentUri,
-                  ),
+                  key: ValueKey('cloud-${item.id}'),
+                  video: createCloudVideoItem(item),
                   colorIndex: index,
                   onTap: () => _openVideo(index),
                 );
@@ -273,84 +279,6 @@ class _CloudMediaPageState extends State<_CloudMediaPage> {
         ),
       ],
     };
-  }
-}
-
-class _CloudHeader extends StatelessWidget {
-  const _CloudHeader({
-    required this.title,
-    required this.icon,
-    required this.accent,
-    required this.count,
-    required this.isRefreshing,
-    required this.onRefresh,
-  });
-
-  final String title;
-  final IconData icon;
-  final Color accent;
-  final int count;
-  final bool isRefreshing;
-  final VoidCallback onRefresh;
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      children: [
-        IconButton(
-          key: Key('$title返回按钮'),
-          tooltip: '返回菠萝首页',
-          onPressed: () => Navigator.of(context).pop(),
-          style: IconButton.styleFrom(
-            backgroundColor: AppColors.paper.withValues(alpha: 0.94),
-            foregroundColor: AppColors.ink,
-            side: BorderSide(color: accent.withValues(alpha: 0.16)),
-          ),
-          icon: const Icon(Icons.arrow_back_rounded),
-        ),
-        const SizedBox(width: 12),
-        DecoratedBox(
-          decoration: BoxDecoration(
-            color: accent.withValues(alpha: 0.13),
-            borderRadius: BorderRadius.circular(16),
-          ),
-          child: SizedBox.square(dimension: 50, child: Icon(icon, color: accent, size: 28)),
-        ),
-        const SizedBox(width: 13),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                title,
-                key: Key('$title子页面标题'),
-                style: Theme.of(context).textTheme.headlineSmall,
-              ),
-              Text(
-                '$count 项 · 文件名倒序',
-                style: Theme.of(context).textTheme.bodyMedium
-                    ?.copyWith(fontWeight: FontWeight.w600),
-              ),
-            ],
-          ),
-        ),
-        IconButton.filledTonal(
-          key: Key('$title刷新按钮'),
-          tooltip: '刷新$title',
-          onPressed: isRefreshing ? null : onRefresh,
-          style: IconButton.styleFrom(
-            backgroundColor: accent.withValues(alpha: 0.12),
-            foregroundColor: accent,
-          ),
-          icon: isRefreshing
-              ? SizedBox.square(
-                  dimension: 22,
-                  child: CircularProgressIndicator(color: accent, strokeWidth: 2.5),
-                )
-              : const Icon(Icons.refresh_rounded),
-        ),
-      ],
-    );
   }
 }
 
@@ -440,6 +368,7 @@ class _PhotoCard extends StatelessWidget {
                   tag: '相册-${item.id}',
                   child: Image.network(
                     item.thumbnailUri.toString(),
+                    headers: item.httpHeaders,
                     fit: BoxFit.cover,
                     loadingBuilder: (context, child, progress) => progress == null
                         ? child

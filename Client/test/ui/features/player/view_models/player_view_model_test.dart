@@ -8,6 +8,40 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   group('PlayerViewModel', () {
+    test('评论覆盖期间初始化完成也不自动播放，关闭后恢复', () async {
+      final gate = Completer<void>();
+      final factory = _FakePlaybackControllerFactory(initializeGate: gate);
+      final model = PlayerViewModel(
+        items: [_video('1')],
+        initialIndex: 0,
+        controllerFactory: factory,
+      );
+      final pending = model.initialize();
+      await Future<void>.delayed(Duration.zero);
+      await model.suspendForOverlay();
+      gate.complete();
+      await pending;
+      expect(model.currentSnapshot.isPlaying, isFalse);
+      await model.resumeAfterOverlay();
+      expect(model.currentSnapshot.isPlaying, isTrue);
+      model.dispose();
+    });
+
+    test('已经暂停的视频关闭评论后仍暂停', () async {
+      final factory = _FakePlaybackControllerFactory();
+      final model = PlayerViewModel(
+        items: [_video('1')],
+        initialIndex: 0,
+        controllerFactory: factory,
+      );
+      await model.initialize();
+      await model.togglePlayback();
+      await model.suspendForOverlay();
+      await model.resumeAfterOverlay();
+      expect(model.currentSnapshot.isPlaying, isFalse);
+      model.dispose();
+    });
+
     test('初始化后自动播放并预加载相邻视频', () async {
       final factory = _FakePlaybackControllerFactory();
       final viewModel = PlayerViewModel(
@@ -45,6 +79,47 @@ void main() {
       expect(viewModel.currentIndex, 1);
       expect(factory.controllers[0].pauseCount, 1);
       expect(factory.controllers[1].playCount, 1);
+      viewModel.dispose();
+    });
+
+    test('原生独占画面切页时立即释放旧控制器且不预加载相邻视频', () async {
+      final factory = _FakePlaybackControllerFactory(usesExclusiveVideoView: true);
+      final viewModel = PlayerViewModel(
+        items: [_video('1'), _video('2')],
+        initialIndex: 0,
+        controllerFactory: factory,
+      );
+
+      await viewModel.initialize();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(factory.controllers, hasLength(1));
+      final first = factory.controllers.first;
+
+      await viewModel.changePage(1);
+
+      expect(first.wasDisposed, isTrue);
+      expect(viewModel.currentIndex, 1);
+      expect(factory.controllers, hasLength(2));
+      expect(factory.controllers.last.snapshot.isPlaying, isTrue);
+      viewModel.dispose();
+    });
+
+    test('退出播放页时清空并等待所有播放控制器释放', () async {
+      final factory = _FakePlaybackControllerFactory();
+      final viewModel = PlayerViewModel(
+        items: [_video('1'), _video('2')],
+        initialIndex: 0,
+        controllerFactory: factory,
+      );
+      await viewModel.initialize();
+      await Future<void>.delayed(Duration.zero);
+
+      await viewModel.releaseForExit();
+
+      expect(viewModel.currentController, isNull);
+      expect(factory.controllers, isNotEmpty);
+      expect(factory.controllers.every((controller) => controller.wasReleased), isTrue);
       viewModel.dispose();
     });
 
@@ -183,6 +258,59 @@ void main() {
       expect(factory.controllers.single.snapshot.isPlaying, isTrue);
       viewModel.dispose();
     });
+
+    test('可配置播放器收到直连请求头与代理回退地址', () async {
+      final factory = _ConfigurableFactory();
+      final fallback = Uri.parse('https://service.test/content');
+      final item = VideoItem(
+        id: 'cloud',
+        title: '云视频',
+        coverUri: Uri.parse('https://service.test/thumb'),
+        streamUri: Uri.parse('https://service.test/direct'),
+        httpHeaders: const {'User-Agent': 'pan.baidu.com'},
+        fallbackStreamUri: fallback,
+      );
+      final viewModel = PlayerViewModel(items: [item], initialIndex: 0, controllerFactory: factory);
+
+      await viewModel.initialize();
+
+      expect(factory.streamUri, item.streamUri);
+      expect(factory.httpHeaders, item.httpHeaders);
+      expect(factory.fallbackStreamUri, fallback);
+      viewModel.dispose();
+    });
+
+    test('播放器创建前按需解析临时直连地址且同一条目只解析一次', () async {
+      final factory = _ConfigurableFactory();
+      final source = _video('lease');
+      var resolveCount = 0;
+      final resolved = VideoItem(
+        id: source.id,
+        title: source.title,
+        coverUri: source.coverUri,
+        streamUri: Uri.parse('https://download.quark.cn/video.mp4'),
+        httpHeaders: const {'Cookie': '__puus=temporary'},
+        fallbackStreamUri: source.streamUri,
+      );
+      final viewModel = PlayerViewModel(
+        items: [source],
+        initialIndex: 0,
+        controllerFactory: factory,
+        itemResolver: (index, item) async {
+          resolveCount++;
+          return resolved;
+        },
+      );
+
+      expect(resolveCount, 0);
+      await viewModel.initialize();
+
+      expect(resolveCount, 1);
+      expect(factory.streamUri, resolved.streamUri);
+      expect(factory.httpHeaders, resolved.httpHeaders);
+      expect(factory.fallbackStreamUri, source.streamUri);
+      viewModel.dispose();
+    });
   });
 }
 
@@ -197,11 +325,17 @@ VideoItem _video(String id) {
 }
 
 class _FakePlaybackControllerFactory implements PlaybackControllerFactory {
-  _FakePlaybackControllerFactory({this.playShouldFail = false, this.playGate, this.initializeGate});
+  _FakePlaybackControllerFactory({
+    this.playShouldFail = false,
+    this.playGate,
+    this.initializeGate,
+    this.usesExclusiveVideoView = false,
+  });
 
   final bool playShouldFail;
   final Completer<void>? playGate;
   final Completer<void>? initializeGate;
+  final bool usesExclusiveVideoView;
   final List<_FakePlaybackController> controllers = [];
   final List<Uri?> hlsUris = [];
 
@@ -212,6 +346,7 @@ class _FakePlaybackControllerFactory implements PlaybackControllerFactory {
       playShouldFail: playShouldFail,
       playGate: playGate,
       initializeGate: initializeGate,
+      usesExclusiveVideoView: usesExclusiveVideoView,
     );
     controllers.add(controller);
     return controller;
@@ -241,17 +376,22 @@ class _FakePlaybackController extends PlaybackController {
     required this.playShouldFail,
     required this.playGate,
     required this.initializeGate,
+    this.usesExclusiveVideoView = false,
   });
 
   final bool playShouldFail;
   final Completer<void>? playGate;
   final Completer<void>? initializeGate;
+  @override
+  final bool usesExclusiveVideoView;
   int initializeCount = 0;
   int playCount = 0;
   int pauseCount = 0;
   Duration? lastSeek;
   final List<double> volumeChanges = [];
   Uri? posterUri;
+  bool wasDisposed = false;
+  bool wasReleased = false;
   PlaybackSnapshot _snapshot = const PlaybackSnapshot.loading();
 
   @override
@@ -311,6 +451,18 @@ class _FakePlaybackController extends PlaybackController {
     notifyListeners();
   }
 
+  @override
+  void dispose() {
+    wasDisposed = true;
+    super.dispose();
+  }
+
+  @override
+  Future<void> release() async {
+    wasReleased = true;
+    await super.release();
+  }
+
   PlaybackSnapshot _copySnapshot({bool? isPlaying, Duration? position}) {
     return PlaybackSnapshot(
       isInitialized: _snapshot.isInitialized,
@@ -322,5 +474,31 @@ class _FakePlaybackController extends PlaybackController {
       size: _snapshot.size,
       errorMessage: _snapshot.errorMessage,
     );
+  }
+}
+
+class _ConfigurableFactory implements ConfigurablePlaybackControllerFactory {
+  Uri? streamUri;
+  Map<String, String>? httpHeaders;
+  Uri? fallbackStreamUri;
+
+  @override
+  PlaybackController create(Uri streamUri, {Uri? hlsUri}) {
+    throw StateError('应调用可配置工厂');
+  }
+
+  @override
+  PlaybackController createWithOptions(
+    Uri streamUri, {
+    Uri? hlsUri,
+    Map<String, String> httpHeaders = const <String, String>{},
+    int? sourceLengthBytes,
+    Uri? fallbackStreamUri,
+    Map<String, String> fallbackHttpHeaders = const <String, String>{},
+  }) {
+    this.streamUri = streamUri;
+    this.httpHeaders = httpHeaders;
+    this.fallbackStreamUri = fallbackStreamUri;
+    return _FakePlaybackController(playShouldFail: false, playGate: null, initializeGate: null);
   }
 }

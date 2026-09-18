@@ -1,19 +1,27 @@
 mod api;
 mod asset_layout;
+mod auth;
 mod baidu;
+mod cloud;
+mod comments;
 mod config;
 mod cover;
 mod discovery;
+mod edge;
+mod favorites;
 mod hls;
 mod hls_migration;
 mod monitor;
+mod quark;
 mod update;
 
 use std::{process::ExitCode, sync::Arc};
 
 use anyhow::{Context, Result, bail};
 use api::{AppState, build_router};
-use baidu::BaiduCloud;
+use auth::AuthService;
+use axum::http::HeaderValue;
+use cloud::CloudSource;
 use config::AppConfig;
 use cover::{CoverResolver, FfmpegCoverGenerator};
 use discovery::{CatalogStore, MediaScanner};
@@ -49,12 +57,31 @@ async fn run() -> Result<()> {
     }
 
     let config = AppConfig::from_env()?;
+    let auth = AuthService::initialize(
+        config.database_path.clone(),
+        config.initial_username.clone(),
+        config.initial_password.clone(),
+        config.session_ttl,
+    )
+    .await?;
+    let cors_origins = config
+        .cors_origins
+        .iter()
+        .map(|origin| {
+            HeaderValue::from_str(origin)
+                .with_context(|| format!("BOBO_CORS_ORIGINS 包含无效来源：{origin}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let _asset_library_lock = asset_layout::lock_asset_library(&config.hls_cache_dir)?;
-    let baidu = BaiduCloud::from_env().await?;
-    if let Some(cloud) = &baidu {
-        info!("百度网盘直连已启用：根目录={}", cloud.root_path());
+    let cloud = CloudSource::from_env().await?;
+    if let Some(source) = &cloud {
+        info!(
+            "{}内容已启用：根目录={}",
+            source.provider_name(),
+            source.root_path()
+        );
     } else {
-        info!("百度网盘直连未启用");
+        info!("云端网盘内容未启用");
     }
     let cover_generator = Arc::new(FfmpegCoverGenerator::new(
         config.ffmpeg_bin.clone(),
@@ -116,14 +143,17 @@ async fn run() -> Result<()> {
         catalog: store,
         hls: hls_manager,
         update_dir: config.update_dir.clone(),
-        baidu,
+        cloud,
+        auth,
+        cors_origins,
     });
     let listener = tokio::net::TcpListener::bind(config.bind_addr)
         .await
         .with_context(|| format!("无法监听地址 {}", config.bind_addr))?;
     info!(
-        "菠萝乐园服务已启动：http://{}，媒体目录={}，自动封面缓存={}，HLS 缓存={}，HLS 预热数量={}，升级包目录={}",
+        "菠萝乐园服务已启动：http://{}，用户数据库={}，媒体目录={}，自动封面缓存={}，HLS 缓存={}，HLS 预热数量={}，升级包目录={}",
         config.bind_addr,
+        config.database_path.display(),
         config.media_dir.display(),
         config.cover_cache_dir.display(),
         config.hls_cache_dir.display(),

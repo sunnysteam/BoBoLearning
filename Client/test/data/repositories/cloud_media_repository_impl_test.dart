@@ -15,8 +15,8 @@ void main() {
       return http.Response.bytes(
         utf8.encode('''
           {"items":[
-            {"id":"1","title":"A.mp4","fileName":"A.mp4","kind":"video","sizeBytes":10,"modifiedAt":20,"thumbnailUrl":"/api/v1/cloud/media/1/thumbnail","contentUrl":"/api/v1/cloud/media/1/content"},
-            {"id":"2","title":"C.mp4","fileName":"C.mp4","kind":"video","sizeBytes":30,"modifiedAt":40,"thumbnailUrl":"/api/v1/cloud/media/2/thumbnail","contentUrl":"/api/v1/cloud/media/2/content"}
+            {"id":"1","title":"A.mp4","fileName":"A.mp4","kind":"video","sizeBytes":10,"modifiedAt":20,"thumbnailUrl":"/api/v1/cloud/media/1/thumbnail","contentUrl":"/api/v1/cloud/media/1/content","directContentUrl":"/api/v1/cloud/media/1/direct"},
+            {"id":"2","title":"C.mp4","fileName":"C.mp4","kind":"video","sizeBytes":30,"modifiedAt":40,"thumbnailUrl":"/api/v1/cloud/media/2/thumbnail","contentUrl":"/api/v1/cloud/media/2/content","directContentUrl":"/api/v1/cloud/media/2/direct","edgeContentUrl":"/api/v1/cloud/media/2/direct","androidDirectLeaseUrl":"/api/v1/cloud/media/2/android-direct-lease"}
           ]}
         '''),
         200,
@@ -27,6 +27,7 @@ void main() {
     final repository = CloudMediaRepositoryImpl(
       apiService: CloudMediaApiService(client: client, apiBaseUri: config.apiBaseUri),
       config: config,
+      httpHeadersProvider: () => const {'Authorization': 'Bearer test-token'},
     );
 
     final items = await repository.fetchMedia(CloudMediaKind.video);
@@ -36,6 +37,112 @@ void main() {
       items.first.contentUri.toString(),
       'https://example.test/server/api/v1/cloud/media/2/content',
     );
+    expect(
+      items.first.directContentUri.toString(),
+      'https://example.test/server/api/v1/cloud/media/2/direct',
+    );
+    expect(items.first.httpHeaders, {'Authorization': 'Bearer test-token'});
+    expect(
+      items.first.edgeContentUri.toString(),
+      'https://example.test/server/api/v1/cloud/media/2/direct',
+    );
+    expect(
+      items.first.androidDirectLeaseUri.toString(),
+      'https://example.test/server/api/v1/cloud/media/2/android-direct-lease',
+    );
+  });
+
+  test('Android 直连租约只返回夸克地址与最小 Cookie 请求头', () async {
+    final client = MockClient((request) async {
+      expect(
+        request.url.toString(),
+        'https://example.test/server/api/v1/cloud/media/2/android-direct-lease',
+      );
+      return http.Response.bytes(
+        utf8.encode(
+          '{"url":"https://download.quark.cn/video.mp4","cookie":"__puus=temporary","playableSizeBytes":24}',
+        ),
+        200,
+        headers: {'content-type': 'application/json; charset=utf-8'},
+      );
+    });
+    final config = AppConfig.fromApiServerUrl('https://example.test/server/');
+    final repository = CloudMediaRepositoryImpl(
+      apiService: CloudMediaApiService(client: client, apiBaseUri: config.apiBaseUri),
+      config: config,
+    );
+    final item = CloudMediaItem(
+      id: '2',
+      fileName: 'C.mp4',
+      kind: CloudMediaKind.video,
+      sizeBytes: 30,
+      modifiedAt: 40,
+      thumbnailUri: Uri.parse('https://example.test/thumb'),
+      contentUri: Uri.parse('https://example.test/content'),
+      directContentUri: Uri.parse('https://example.test/content'),
+      androidDirectLeaseUri: Uri.parse(
+        'https://example.test/server/api/v1/cloud/media/2/android-direct-lease',
+      ),
+    );
+
+    final lease = await repository.fetchAndroidDirectLease(item);
+
+    expect(lease.streamUri, Uri.parse('https://download.quark.cn/video.mp4'));
+    expect(lease.httpHeaders, const {'Cookie': '__puus=temporary'});
+    expect(lease.playableSizeBytes, 24);
+    expect(lease.httpHeaders, isNot(contains('Authorization')));
+  });
+
+  test('旧服务缺少可播放长度时使用列表文件长度', () async {
+    final client = MockClient(
+      (_) async => http.Response(
+        '{"url":"https://download.quark.cn/video.mp4","cookie":"__puus=temporary"}',
+        200,
+      ),
+    );
+    final config = AppConfig.fromApiServerUrl('https://example.test/server/');
+    final repository = CloudMediaRepositoryImpl(
+      apiService: CloudMediaApiService(client: client, apiBaseUri: config.apiBaseUri),
+      config: config,
+    );
+    final item = CloudMediaItem(
+      id: '2',
+      fileName: 'C.mp4',
+      kind: CloudMediaKind.video,
+      sizeBytes: 30,
+      modifiedAt: 40,
+      thumbnailUri: Uri.parse('https://example.test/thumb'),
+      contentUri: Uri.parse('https://example.test/content'),
+      directContentUri: Uri.parse('https://example.test/content'),
+      androidDirectLeaseUri: Uri.parse('https://example.test/server/lease'),
+    );
+
+    final lease = await repository.fetchAndroidDirectLease(item);
+
+    expect(lease.playableSizeBytes, 30);
+  });
+
+  test('旧服务未返回直连地址时安全回退到代理地址', () async {
+    final client = MockClient(
+      (_) async => http.Response.bytes(
+        utf8.encode('''
+          {"items":[
+            {"id":"1","title":"A.mp4","fileName":"A.mp4","kind":"video","sizeBytes":10,"modifiedAt":20,"thumbnailUrl":"/thumb","contentUrl":"/content"}
+          ]}
+        '''),
+        200,
+        headers: {'content-type': 'application/json; charset=utf-8'},
+      ),
+    );
+    final config = AppConfig.fromApiServerUrl('https://example.test/');
+    final repository = CloudMediaRepositoryImpl(
+      apiService: CloudMediaApiService(client: client, apiBaseUri: config.apiBaseUri),
+      config: config,
+    );
+
+    final items = await repository.fetchMedia(CloudMediaKind.video);
+
+    expect(items.single.directContentUri, items.single.contentUri);
   });
 
   test('百度媒体接口优先展示后端中文错误', () async {

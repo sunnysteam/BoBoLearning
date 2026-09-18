@@ -2,8 +2,11 @@ import 'dart:async';
 import 'dart:ui' as ui;
 
 import 'package:bobo_learning/domain/models/cloud_media_item.dart';
+import 'package:bobo_learning/domain/models/favorite_item.dart';
 import 'package:bobo_learning/ui/core/app_theme.dart';
 import 'package:bobo_learning/ui/core/immersive_viewer.dart';
+import 'package:bobo_learning/ui/core/system_ui.dart';
+import 'package:bobo_learning/ui/features/comments/widgets/media_actions.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -11,15 +14,13 @@ import 'package:flutter/services.dart';
 
 typedef PhotoImageProvider = ImageProvider<Object> Function(Uri uri);
 
-ImageProvider<Object> _networkImage(Uri uri) => NetworkImage(uri.toString());
-
 /// 使用打开时的相册快照，避免列表刷新改变当前照片与相邻顺序。
 class PhotoViewerPage extends StatefulWidget {
   PhotoViewerPage({
     required List<CloudMediaItem> items,
     required this.initialIndex,
     this.desktopNavigationEnabled = kIsWeb,
-    this.imageProvider = _networkImage,
+    this.imageProvider,
     super.key,
   }) : assert(items.isNotEmpty),
        assert(initialIndex >= 0 && initialIndex < items.length),
@@ -28,7 +29,7 @@ class PhotoViewerPage extends StatefulWidget {
   final List<CloudMediaItem> items;
   final int initialIndex;
   final bool desktopNavigationEnabled;
-  final PhotoImageProvider imageProvider;
+  final PhotoImageProvider? imageProvider;
 
   @override
   State<PhotoViewerPage> createState() => _PhotoViewerPageState();
@@ -45,8 +46,20 @@ class _PhotoViewerPageState extends State<PhotoViewerPage> {
   final Set<String> _prefetched = {};
 
   @override
+  void initState() {
+    super.initState();
+    unawaited(restoreViewerSystemUi());
+  }
+
+  ImageProvider<Object> _imageProvider(CloudMediaItem item, Uri uri) {
+    return widget.imageProvider?.call(uri) ??
+        NetworkImage(uri.toString(), headers: item.httpHeaders);
+  }
+
+  @override
   void dispose() {
     _pages.dispose();
+    unawaited(restoreAppSystemUi());
     super.dispose();
   }
 
@@ -99,7 +112,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage> {
     }
     final next = widget.items[index + 1];
     if (_prefetched.add(next.id)) {
-      unawaited(precacheImage(widget.imageProvider(next.contentUri), context, onError: (_, _) {}));
+      unawaited(precacheImage(_imageProvider(next, next.contentUri), context, onError: (_, _) {}));
     }
   }
 
@@ -108,7 +121,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage> {
     final item = widget.items[_index];
     return Scaffold(
       key: const Key('相册大图页'),
-      backgroundColor: const Color(0xFF151B22),
+      backgroundColor: AppColors.viewer,
       body: CallbackShortcuts(
         bindings: {
           const SingleActivator(LogicalKeyboardKey.arrowLeft): () => _navigate(_index - 1),
@@ -133,7 +146,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage> {
                         child: ImageFiltered(
                           imageFilter: ui.ImageFilter.blur(sigmaX: 28, sigmaY: 28),
                           child: Image(
-                            image: widget.imageProvider(item.thumbnailUri),
+                            image: _imageProvider(item, item.thumbnailUri),
                             fit: BoxFit.cover,
                             color: Colors.black.withValues(alpha: 0.76),
                             colorBlendMode: BlendMode.darken,
@@ -162,7 +175,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage> {
                           item: widget.items[index],
                           active: index == _index,
                           desktop: desktop,
-                          imageProvider: widget.imageProvider,
+                          imageProvider: (uri) => _imageProvider(widget.items[index], uri),
                           onReady: () => _photoReady(index),
                           onZoomChanged: (zoomed) {
                             if (index == _index && zoomed != _zoomed) {
@@ -219,45 +232,38 @@ class _PhotoViewerPageState extends State<PhotoViewerPage> {
                             desktop ? 32 : 20,
                             24,
                           ),
-                          child: Row(
-                            children: [
-                              ViewerButton(
-                                key: const Key('返回相册按钮'),
-                                label: '返回相册',
-                                icon: Icons.arrow_back_rounded,
-                                onPressed: () => Navigator.of(context).pop(),
-                              ),
-                              const SizedBox(width: 14),
-                              const Expanded(
-                                child: Text(
-                                  '菠萝相册',
-                                  style: TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 16,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                              ),
-                              Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                                decoration: BoxDecoration(
-                                  color: Colors.white.withValues(alpha: 0.09),
-                                  borderRadius: BorderRadius.circular(24),
-                                  border: Border.all(color: Colors.white.withValues(alpha: 0.1)),
-                                ),
-                                child: Text(
-                                  '${_index + 1} / ${widget.items.length}',
-                                  key: const Key('照片序号'),
-                                  semanticsLabel: '第 ${_index + 1} 张，共 ${widget.items.length} 张',
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                              ),
-                            ],
+                          child: ViewerGlassTopBar(
+                            keyPrefix: '照片',
+                            title: '菠萝相册',
+                            backLabel: '返回相册',
+                            backIcon: Icons.arrow_back_rounded,
+                            onBack: () => Navigator.of(context).pop(),
+                            backButtonKey: const Key('返回相册按钮'),
+                            position: '${_index + 1} / ${widget.items.length}',
+                            positionKey: const Key('照片序号'),
+                            positionSemanticsLabel: '第 ${_index + 1} 张，共 ${widget.items.length} 张',
                           ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  Positioned(
+                    right: desktop ? 104 : 20,
+                    bottom: 100,
+                    child: SafeArea(
+                      top: false,
+                      left: false,
+                      child: MediaActions(
+                        key: ValueKey('照片收藏-${item.id}'),
+                        item: FavoriteItem(
+                          ref: FavoriteRef(
+                            category: FavoriteCategory.cloudPhoto,
+                            source: item.source,
+                            mediaId: item.id,
+                          ),
+                          title: item.fileName,
+                          createdAt: DateTime.now(),
+                          coverUri: item.thumbnailUri,
                         ),
                       ),
                     ),

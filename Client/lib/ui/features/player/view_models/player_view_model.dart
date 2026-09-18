@@ -4,6 +4,8 @@ import 'package:bobo_learning/domain/models/video_item.dart';
 import 'package:bobo_learning/ui/features/player/services/playback_controller.dart';
 import 'package:flutter/foundation.dart';
 
+typedef PlaybackItemResolver = Future<VideoItem> Function(int index, VideoItem item);
+
 /// 播放页状态、控制器生命周期和顺序切换逻辑。
 class PlayerViewModel extends ChangeNotifier {
   PlayerViewModel({
@@ -11,6 +13,7 @@ class PlayerViewModel extends ChangeNotifier {
     required int initialIndex,
     required this._controllerFactory,
     bool? useMutedWebAutoPlay,
+    this.itemResolver,
     this.initializationTimeout = const Duration(seconds: 20),
   }) : assert(items.isNotEmpty),
        assert(initialIndex >= 0 && initialIndex < items.length),
@@ -20,11 +23,14 @@ class PlayerViewModel extends ChangeNotifier {
 
   final List<VideoItem> items;
   final PlaybackControllerFactory _controllerFactory;
+  final PlaybackItemResolver? itemResolver;
   final bool _useMutedWebAutoPlay;
   final Duration initializationTimeout;
   final Map<int, PlaybackController> _controllers = {};
   final Map<int, Future<void>> _initializations = {};
   final Map<int, String> _initializationErrors = {};
+  final Map<int, VideoItem> _resolvedItems = {};
+  final Map<int, Future<VideoItem>> _itemResolutions = {};
 
   int _currentIndex;
   int _activationVersion = 0;
@@ -33,6 +39,9 @@ class PlayerViewModel extends ChangeNotifier {
   bool _isMutedForAutoPlay = false;
   bool _resumeAfterSeek = false;
   bool _disposed = false;
+  bool _overlaySuspended = false;
+  bool _resumeAfterOverlay = false;
+  int? _overlayIndex;
 
   int get currentIndex => _currentIndex;
   VideoItem get currentItem => items[_currentIndex];
@@ -48,6 +57,29 @@ class PlayerViewModel extends ChangeNotifier {
   PlaybackController? controllerAt(int index) => _controllers[index];
 
   Future<void> initialize() => _activate(_currentIndex, autoPlay: true);
+
+  /// 评论覆盖期间连初始化完成后的自动播放也挂起，不改变原有暂停意图。
+  Future<void> suspendForOverlay() async {
+    _overlaySuspended = true;
+    _overlayIndex = _currentIndex;
+    _resumeAfterOverlay = currentSnapshot.isPlaying || _isAutoPlayPending;
+    if (currentSnapshot.isPlaying) await currentController?.pause();
+  }
+
+  Future<void> resumeAfterOverlay() async {
+    final resume = _resumeAfterOverlay && _overlayIndex == _currentIndex;
+    _overlaySuspended = false;
+    _resumeAfterOverlay = false;
+    if (_disposed ||
+        !resume ||
+        currentController == null ||
+        !currentSnapshot.isInitialized ||
+        currentSnapshot.isCompleted) {
+      return;
+    }
+    await _playWithFallback(currentController!);
+    _notify();
+  }
 
   Future<void> changePage(int index) async {
     if (index < 0 || index >= items.length || index == _currentIndex) {
@@ -121,6 +153,8 @@ class PlayerViewModel extends ChangeNotifier {
   Future<void> retryCurrent() async {
     final old = _controllers.remove(_currentIndex);
     _initializations.remove(_currentIndex);
+    _resolvedItems.remove(_currentIndex);
+    _itemResolutions.remove(_currentIndex);
     old?.dispose();
     _initializationErrors.remove(_currentIndex);
     _requiresUserPlay = false;
@@ -128,9 +162,30 @@ class PlayerViewModel extends ChangeNotifier {
     await _activate(_currentIndex, autoPlay: true);
   }
 
+  /// 撤下播放页前等待原生画面完整释放，避免 SurfaceView 跨路由残留。
+  Future<void> releaseForExit() async {
+    if (_disposed) {
+      return;
+    }
+    _activationVersion++;
+    _isAutoPlayPending = false;
+    _requiresUserPlay = false;
+    _isMutedForAutoPlay = false;
+    _resumeAfterSeek = false;
+    final controllers = _controllers.values.toList(growable: false);
+    _controllers.clear();
+    _initializations.clear();
+    _initializationErrors.clear();
+    _resolvedItems.clear();
+    _itemResolutions.clear();
+    _notify();
+    await Future.wait(controllers.map((controller) => controller.release()));
+  }
+
   Future<void> _activate(int index, {required bool autoPlay}) async {
     final version = ++_activationVersion;
-    final previous = _controllers[_currentIndex];
+    final previousIndex = _currentIndex;
+    final previous = _controllers[previousIndex];
     _currentIndex = index;
     _isAutoPlayPending = autoPlay;
     _requiresUserPlay = false;
@@ -148,6 +203,11 @@ class PlayerViewModel extends ChangeNotifier {
       if (_disposed || version != _activationVersion || index != _currentIndex) {
         return;
       }
+      if (previousIndex != index && (previous?.usesExclusiveVideoView ?? false)) {
+        // PlatformView 使用独立原生 Surface；旧实例继续驻留会在竖向切页时压住新画面。
+        _disposeController(previousIndex);
+        _notify();
+      }
       _pruneControllers();
       final controller = await _ensureInitialized(index, retryFailedPreload: true);
       if (_disposed || version != _activationVersion || index != _currentIndex) {
@@ -157,8 +217,10 @@ class PlayerViewModel extends ChangeNotifier {
         await _playWithFallback(controller, isAutomatic: true);
       }
       _notify();
-      unawaited(_preload(index - 1));
-      unawaited(_preload(index + 1));
+      if (!controller.usesExclusiveVideoView) {
+        unawaited(_preload(index - 1));
+        unawaited(_preload(index + 1));
+      }
     } on Object {
       if (!_disposed && version == _activationVersion) {
         _notify();
@@ -175,12 +237,23 @@ class PlayerViewModel extends ChangeNotifier {
     int index, {
     bool retryFailedPreload = false,
   }) async {
+    final item = await _resolveItem(index);
+    if (_disposed) {
+      throw StateError('播放器已释放，无法继续初始化');
+    }
     final controller = _controllers.putIfAbsent(index, () {
-      final created = _controllerFactory.create(
-        items[index].streamUri,
-        hlsUri: items[index].hlsUri,
-      );
-      created.setPoster(items[index].coverUri);
+      final created = switch (_controllerFactory) {
+        ConfigurablePlaybackControllerFactory configurable => configurable.createWithOptions(
+          item.streamUri,
+          hlsUri: item.hlsUri,
+          httpHeaders: item.httpHeaders,
+          sourceLengthBytes: item.streamLengthBytes,
+          fallbackStreamUri: item.fallbackStreamUri,
+          fallbackHttpHeaders: item.fallbackHttpHeaders,
+        ),
+        _ => _controllerFactory.create(item.streamUri, hlsUri: item.hlsUri),
+      };
+      created.setPoster(item.coverUri);
       _notify();
       return created;
     });
@@ -230,6 +303,34 @@ class PlayerViewModel extends ChangeNotifier {
     }
   }
 
+  Future<VideoItem> _resolveItem(int index) async {
+    final cached = _resolvedItems[index];
+    if (cached != null) {
+      return cached;
+    }
+    final existing = _itemResolutions[index];
+    if (existing != null) {
+      return existing;
+    }
+    final resolver = itemResolver;
+    if (resolver == null) {
+      return items[index];
+    }
+    final resolution = resolver(index, items[index]);
+    _itemResolutions[index] = resolution;
+    try {
+      final resolved = await resolution;
+      if (!_disposed && identical(_itemResolutions[index], resolution)) {
+        _resolvedItems[index] = resolved;
+      }
+      return resolved;
+    } finally {
+      if (identical(_itemResolutions[index], resolution)) {
+        _itemResolutions.remove(index);
+      }
+    }
+  }
+
   Future<void> _preload(int index) async {
     if (_disposed || index < 0 || index >= items.length) {
       return;
@@ -249,12 +350,15 @@ class PlayerViewModel extends ChangeNotifier {
   }
 
   Future<void> _playWithFallback(PlaybackController controller, {bool isAutomatic = false}) async {
+    if (_overlaySuspended || _disposed) return;
     try {
       if (isAutomatic && _useMutedWebAutoPlay) {
         await controller.setVolume(0);
         _isMutedForAutoPlay = true;
       }
+      if (_overlaySuspended || _disposed) return;
       await controller.play();
+      if (_overlaySuspended && !_disposed) await controller.pause();
       _requiresUserPlay = false;
     } on Object {
       _requiresUserPlay = true;
@@ -276,6 +380,8 @@ class PlayerViewModel extends ChangeNotifier {
   void _disposeController(int index) {
     _initializations.remove(index);
     _initializationErrors.remove(index);
+    _resolvedItems.remove(index);
+    _itemResolutions.remove(index);
     _controllers.remove(index)?.dispose();
   }
 
@@ -295,6 +401,8 @@ class PlayerViewModel extends ChangeNotifier {
     _controllers.clear();
     _initializations.clear();
     _initializationErrors.clear();
+    _resolvedItems.clear();
+    _itemResolutions.clear();
     super.dispose();
   }
 }

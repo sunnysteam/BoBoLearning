@@ -28,6 +28,15 @@ class MainActivity : FlutterActivity() {
             flutterEngine.dartExecutor.binaryMessenger,
             UPDATE_CHANNEL,
         ).setMethodCallHandler(::handleUpdateMethod)
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            PLAYBACK_COMPATIBILITY_CHANNEL,
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "requiresPlatformVideoView" -> result.success(requiresPlatformVideoView())
+                else -> result.notImplemented()
+            }
+        }
     }
 
     override fun onResume() {
@@ -75,6 +84,15 @@ class MainActivity : FlutterActivity() {
             "versionName" to (info.versionName ?: ""),
             "versionCode" to packageVersionCode(info),
         )
+    }
+
+    private fun requiresPlatformVideoView(): Boolean {
+        val manufacturer = Build.MANUFACTURER.lowercase()
+        val brand = Build.BRAND.lowercase()
+        return manufacturer.contains("huawei") ||
+            manufacturer.contains("honor") ||
+            brand.contains("huawei") ||
+            brand.contains("honor")
     }
 
     private fun startDownload(call: MethodCall, result: MethodChannel.Result) {
@@ -413,6 +431,8 @@ class MainActivity : FlutterActivity() {
 
     companion object {
         private const val UPDATE_CHANNEL = "bobo_learning/app_update"
+        private const val PLAYBACK_COMPATIBILITY_CHANNEL =
+            "bobo_learning/playback_compatibility"
         private const val PREFERENCES_NAME = "bobo_learning_update"
         private const val APK_MIME_TYPE = "application/vnd.android.package-archive"
         private const val NO_DOWNLOAD_ID = -1L

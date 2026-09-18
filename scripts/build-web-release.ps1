@@ -11,6 +11,11 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 function Resolve-FlutterCommand {
+    $fvmFlutter = Join-Path $script:ClientRoot ".fvm\flutter_sdk\bin\flutter.bat"
+    if (Test-Path -LiteralPath $fvmFlutter -PathType Leaf) {
+        return $fvmFlutter
+    }
+
     $flutter = Get-Command flutter -ErrorAction SilentlyContinue
     if ($null -ne $flutter) {
         return $flutter.Source
@@ -30,7 +35,7 @@ function Resolve-FlutterCommand {
         }
     }
 
-    throw "未找到 Flutter，请先配置 PATH 或 Client/android/local.properties"
+    throw "未找到 Flutter，请先执行 fvm use 或配置 PATH、Client/android/local.properties"
 }
 
 if ($BuildTimestamp -notmatch '^\d{14}$') {
@@ -50,7 +55,7 @@ if (-not $SkipBuild) {
     Write-Host "正在构建 Flutter Web Release：$BuildTimestamp"
     Push-Location $script:ClientRoot
     try {
-        & $flutterCommand build web --release --base-href=/ "--dart-define=API_BASE_URL=$ApiBaseUrl"
+        & $flutterCommand build web --release --base-href=/ --no-web-resources-cdn "--dart-define=API_BASE_URL=$ApiBaseUrl"
         if ($LASTEXITCODE -ne 0) {
             throw "Flutter Web Release 构建失败，退出码：$LASTEXITCODE"
         }

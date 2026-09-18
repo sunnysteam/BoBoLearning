@@ -4,6 +4,11 @@
 /.playwright-cli/
 /Service/updates/*
 !/Service/updates/.gitkeep
+/Service/data/*
+!/Service/data/.gitignore
 /Service/hls-cache/*
 !/Service/hls-cache/.gitignore
 !/Service/hls-cache/README.md
+
+# FVM Version Cache
+.fvm/

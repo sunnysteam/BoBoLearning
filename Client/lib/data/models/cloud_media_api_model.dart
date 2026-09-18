@@ -10,6 +10,10 @@ class CloudMediaApiModel {
     required this.modifiedAt,
     required this.thumbnailUrl,
     required this.contentUrl,
+    required this.directContentUrl,
+    required this.edgeContentUrl,
+    required this.androidDirectLeaseUrl,
+    this.source = 'unknown',
   });
 
   factory CloudMediaApiModel.fromJson(Map<String, Object?> json) {
@@ -19,24 +23,33 @@ class CloudMediaApiModel {
       'photo' => CloudMediaKind.photo,
       _ => throw const FormatException('云端媒体类型无效'),
     };
+    final contentUrl = _requiredString(json, 'contentUrl');
     return CloudMediaApiModel(
       id: _requiredString(json, 'id'),
+      source: _optionalString(json, 'source') ?? 'unknown',
       fileName: _requiredString(json, 'fileName'),
       kind: kind,
       sizeBytes: _requiredInt(json, 'sizeBytes'),
       modifiedAt: _requiredInt(json, 'modifiedAt'),
       thumbnailUrl: _requiredString(json, 'thumbnailUrl'),
-      contentUrl: _requiredString(json, 'contentUrl'),
+      contentUrl: contentUrl,
+      directContentUrl: _optionalString(json, 'directContentUrl') ?? contentUrl,
+      edgeContentUrl: _optionalString(json, 'edgeContentUrl'),
+      androidDirectLeaseUrl: _optionalString(json, 'androidDirectLeaseUrl'),
     );
   }
 
   final String id;
+  final String source;
   final String fileName;
   final CloudMediaKind kind;
   final int sizeBytes;
   final int modifiedAt;
   final String thumbnailUrl;
   final String contentUrl;
+  final String directContentUrl;
+  final String? edgeContentUrl;
+  final String? androidDirectLeaseUrl;
 
   static String _requiredString(Map<String, Object?> json, String key) {
     final value = json[key];
@@ -52,5 +65,10 @@ class CloudMediaApiModel {
       throw FormatException('云端媒体数据缺少有效字段：$key');
     }
     return value;
+  }
+
+  static String? _optionalString(Map<String, Object?> json, String key) {
+    final value = json[key];
+    return value is String && value.trim().isNotEmpty ? value : null;
   }
 }

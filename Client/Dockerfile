@@ -2,7 +2,7 @@
 
 FROM debian:bookworm-slim AS builder
 
-ARG FLUTTER_VERSION=3.47.2
+ARG FLUTTER_VERSION=3.47.4
 ARG API_BASE_URL=https://wx.jiayuntong.com:5172/server/
 ARG WEB_BUILD_TIMESTAMP=""
 RUN apt-get update \
@@ -25,7 +25,7 @@ COPY Client/web ./web
 COPY Client/assets ./assets
 COPY Client/analysis_options.yaml Client/.metadata ./
 COPY scripts/stamp-web-build.dart /workspace/scripts/stamp-web-build.dart
-RUN flutter build web --release --base-href=/ \
+RUN flutter build web --release --base-href=/ --no-web-resources-cdn \
     "--dart-define=API_BASE_URL=${API_BASE_URL}" \
     && dart /workspace/scripts/stamp-web-build.dart \
         /workspace/Client/build/web "${WEB_BUILD_TIMESTAMP}"

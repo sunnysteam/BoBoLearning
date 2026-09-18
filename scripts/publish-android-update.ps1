@@ -13,6 +13,11 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 function Resolve-FlutterCommand {
+    $fvmFlutter = Join-Path $script:ClientRoot ".fvm\flutter_sdk\bin\flutter.bat"
+    if (Test-Path -LiteralPath $fvmFlutter -PathType Leaf) {
+        return $fvmFlutter
+    }
+
     $flutter = Get-Command flutter -ErrorAction SilentlyContinue
     if ($null -ne $flutter) {
         return $flutter.Source
@@ -32,7 +37,7 @@ function Resolve-FlutterCommand {
         }
     }
 
-    throw "未找到 Flutter，请先配置 PATH 或 Client/android/local.properties"
+    throw "未找到 Flutter，请先执行 fvm use 或配置 PATH、Client/android/local.properties"
 }
 
 function Assert-PathInsideDirectory {

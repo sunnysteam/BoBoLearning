@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     env, fmt, fs,
     path::{Path, PathBuf},
     sync::Arc,
@@ -7,9 +7,14 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use reqwest::{Client, Method, Response, Url, header::RANGE};
+use reqwest::{
+    Client, Method, Response, StatusCode, Url,
+    header::{CONTENT_RANGE, CONTENT_TYPE, LOCATION, RANGE},
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
+
+use crate::cloud::CloudMediaKind;
 
 const FILE_API_URL: &str = "https://pan.baidu.com/rest/2.0/xpan/file";
 const META_API_URL: &str = "https://pan.baidu.com/rest/2.0/xpan/multimedia";
@@ -17,22 +22,11 @@ const DEVICE_CODE_URL: &str = "https://openapi.baidu.com/oauth/2.0/device/code";
 const TOKEN_URL: &str = "https://openapi.baidu.com/oauth/2.0/token";
 const PAGE_SIZE: usize = 1_000;
 const TOKEN_REFRESH_MARGIN_SECS: u64 = 300;
-
-/// 百度网盘内容类型。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CloudMediaKind {
-    Video,
-    Photo,
-}
-
-impl CloudMediaKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Video => "video",
-            Self::Photo => "photo",
-        }
-    }
-}
+const DEFAULT_LINK_CACHE_SECS: u64 = 300;
+const DEFAULT_RANGE_CACHE_SECS: u64 = 120;
+const DEFAULT_RANGE_PREFETCH_BYTES: u64 = 4 * 1024 * 1024;
+const DEFAULT_RANGE_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_RANGE_PREFETCH_IN_FLIGHT: usize = 4;
 
 /// 已通过百度开放 API 校验的只读媒体条目。
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -77,6 +71,7 @@ pub struct BaiduCloud {
 
 struct BaiduCloudInner {
     client: Client,
+    no_redirect_client: Client,
     app_key: String,
     secret_key: String,
     root_path: String,
@@ -84,12 +79,63 @@ struct BaiduCloudInner {
     token: Mutex<TokenDocument>,
     catalog: Mutex<CatalogCache>,
     cache_ttl: Duration,
+    resolved_links: Mutex<HashMap<i64, ResolvedLinkCacheEntry>>,
+    link_cache_ttl: Duration,
+    range_cache: Mutex<RangeCache>,
+    range_cache_ttl: Duration,
+    range_prefetch_bytes: u64,
+    range_cache_max_bytes: usize,
 }
 
 #[derive(Default)]
 struct CatalogCache {
     loaded_at: Option<Instant>,
     entries: Vec<CloudMediaEntry>,
+}
+
+#[derive(Clone)]
+struct ResolvedLinkCacheEntry {
+    url: Url,
+    loaded_at: Instant,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct ByteRange {
+    start: u64,
+    end: u64,
+}
+
+#[derive(Clone)]
+struct RangeCacheEntry {
+    id: i64,
+    range: ByteRange,
+    total_size: u64,
+    content_type: Option<String>,
+    bytes: Arc<[u8]>,
+    loaded_at: Instant,
+}
+
+#[derive(Default)]
+struct RangeCache {
+    entries: VecDeque<RangeCacheEntry>,
+    in_flight: HashSet<(i64, ByteRange)>,
+    total_bytes: usize,
+}
+
+struct RangeCacheHit {
+    bytes: Vec<u8>,
+    content_range: String,
+    content_type: Option<String>,
+}
+
+/// 百度内容代理可能直接命中内存中的相邻 Range 预读块。
+pub enum BaiduContentResponse {
+    Upstream(Response),
+    Cached {
+        bytes: Vec<u8>,
+        content_range: String,
+        content_type: Option<String>,
+    },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -186,16 +232,35 @@ impl BaiduCloud {
             serde_json::from_str(&token_text).context("百度网盘令牌文件格式不正确，请重新授权")?;
         validate_token(&token)?;
         let cache_secs = parse_u64_env("BOBO_BAIDU_CACHE_SECS", 60)?;
+        let link_cache_secs = parse_u64_env("BOBO_BAIDU_LINK_CACHE_SECS", DEFAULT_LINK_CACHE_SECS)?;
+        let range_cache_secs =
+            parse_u64_env("BOBO_BAIDU_RANGE_CACHE_SECS", DEFAULT_RANGE_CACHE_SECS)?;
+        let range_prefetch_bytes = parse_u64_env(
+            "BOBO_BAIDU_RANGE_PREFETCH_BYTES",
+            DEFAULT_RANGE_PREFETCH_BYTES,
+        )?;
+        let range_cache_max_bytes = usize::try_from(parse_u64_env(
+            "BOBO_BAIDU_RANGE_CACHE_MAX_BYTES",
+            DEFAULT_RANGE_CACHE_MAX_BYTES,
+        )?)
+        .context("BOBO_BAIDU_RANGE_CACHE_MAX_BYTES 超出当前平台可用范围")?;
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::limited(10))
             .build()
             .context("无法初始化百度网盘 HTTP 客户端")?;
+        let no_redirect_client = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .context("无法初始化百度网盘直链解析客户端")?;
 
         Ok(Some(Self {
             inner: Arc::new(BaiduCloudInner {
                 client,
+                no_redirect_client,
                 app_key,
                 secret_key,
                 root_path,
@@ -203,6 +268,12 @@ impl BaiduCloud {
                 token: Mutex::new(token),
                 catalog: Mutex::new(CatalogCache::default()),
                 cache_ttl: Duration::from_secs(cache_secs),
+                resolved_links: Mutex::new(HashMap::new()),
+                link_cache_ttl: Duration::from_secs(link_cache_secs),
+                range_cache: Mutex::new(RangeCache::default()),
+                range_cache_ttl: Duration::from_secs(range_cache_secs),
+                range_prefetch_bytes,
+                range_cache_max_bytes,
             }),
         }))
     }
@@ -253,14 +324,95 @@ impl BaiduCloud {
             .map_err(|_| BaiduCloudError::Unavailable)
     }
 
-    /// 获取临时下载链接并代理原始内容，Range 会原样传给百度下载节点。
+    /// 返回不含 OAuth 令牌的百度临时 CDN 地址，供 Android 播放器跟随 307 直连。
+    pub async fn direct_content_url(&self, id: i64) -> std::result::Result<Url, BaiduCloudError> {
+        self.find_entry(id).await?;
+        self.resolve_content_url(id, false).await
+    }
+
+    /// 代理原始内容；优先复用安全直链，并命中有限 Range 的相邻预读缓存。
     pub async fn proxy_content(
         &self,
         id: i64,
         method: Method,
         range: Option<&str>,
-    ) -> std::result::Result<Response, BaiduCloudError> {
+    ) -> std::result::Result<BaiduContentResponse, BaiduCloudError> {
         self.find_entry(id).await?;
+        let requested_range = if method == Method::GET {
+            range.and_then(parse_bounded_range)
+        } else {
+            None
+        };
+        if let Some(requested) = requested_range
+            && let Some(cached) = self.read_cached_range(id, requested).await
+        {
+            return Ok(cached);
+        }
+
+        let response = self.send_content_request(id, method.clone(), range).await?;
+        if method == Method::GET
+            && requested_range.is_some()
+            && response.status() == StatusCode::PARTIAL_CONTENT
+            && let Some((served, total_size)) = response
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(parse_content_range)
+        {
+            self.schedule_next_range_prefetch(id, served, total_size)
+                .await;
+        }
+        Ok(BaiduContentResponse::Upstream(response))
+    }
+
+    async fn send_content_request(
+        &self,
+        id: i64,
+        method: Method,
+        range: Option<&str>,
+    ) -> std::result::Result<Response, BaiduCloudError> {
+        let mut url = self.resolve_content_url(id, false).await?;
+        for attempt in 0..2 {
+            let mut request = self
+                .inner
+                .client
+                .request(method.clone(), url.clone())
+                .header("User-Agent", "pan.baidu.com");
+            if let Some(value) = range {
+                request = request.header(RANGE, value);
+            }
+            let response = request
+                .send()
+                .await
+                .map_err(|_| BaiduCloudError::Unavailable)?;
+            if attempt == 0
+                && matches!(
+                    response.status(),
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                )
+            {
+                self.invalidate_resolved_link(id).await;
+                url = self.resolve_content_url(id, true).await?;
+                continue;
+            }
+            return Ok(response);
+        }
+        Err(BaiduCloudError::Unavailable)
+    }
+
+    async fn resolve_content_url(
+        &self,
+        id: i64,
+        force_refresh: bool,
+    ) -> std::result::Result<Url, BaiduCloudError> {
+        if !force_refresh {
+            let mut cache = self.inner.resolved_links.lock().await;
+            cache.retain(|_, entry| entry.loaded_at.elapsed() < self.inner.link_cache_ttl);
+            if let Some(entry) = cache.get(&id) {
+                return Ok(entry.url.clone());
+            }
+        }
+
         let mut access_token = self.access_token(false).await?;
         let mut dlink = match self.fetch_dlink(id, &access_token).await {
             Err(BaiduCloudError::Unauthorized) => {
@@ -273,18 +425,167 @@ impl BaiduCloud {
             .query_pairs_mut()
             .append_pair("access_token", &access_token);
 
-        let mut request = self
+        let response = self
             .inner
-            .client
-            .request(method, dlink)
-            .header("User-Agent", "pan.baidu.com");
-        if let Some(value) = range {
-            request = request.header(RANGE, value);
-        }
-        request
+            .no_redirect_client
+            .get(dlink)
+            .header("User-Agent", "pan.baidu.com")
+            .header(RANGE, "bytes=0-0")
             .send()
             .await
-            .map_err(|_| BaiduCloudError::Unavailable)
+            .map_err(|_| BaiduCloudError::Unavailable)?;
+        if !response.status().is_redirection() {
+            return Err(BaiduCloudError::Unavailable);
+        }
+        let location = response
+            .headers()
+            .get(LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .ok_or(BaiduCloudError::Unavailable)?;
+        let resolved = response
+            .url()
+            .join(location)
+            .map_err(|_| BaiduCloudError::Unavailable)?;
+        validate_resolved_url(&resolved)?;
+
+        if !self.inner.link_cache_ttl.is_zero() {
+            let mut cache = self.inner.resolved_links.lock().await;
+            cache.retain(|_, entry| entry.loaded_at.elapsed() < self.inner.link_cache_ttl);
+            cache.insert(
+                id,
+                ResolvedLinkCacheEntry {
+                    url: resolved.clone(),
+                    loaded_at: Instant::now(),
+                },
+            );
+        }
+        Ok(resolved)
+    }
+
+    async fn invalidate_resolved_link(&self, id: i64) {
+        self.inner.resolved_links.lock().await.remove(&id);
+    }
+
+    async fn read_cached_range(
+        &self,
+        id: i64,
+        requested: ByteRange,
+    ) -> Option<BaiduContentResponse> {
+        if self.inner.range_cache_ttl.is_zero() || self.inner.range_cache_max_bytes == 0 {
+            return None;
+        }
+        let mut cache = self.inner.range_cache.lock().await;
+        cache.prune_expired(self.inner.range_cache_ttl);
+        let hit = cache.read(id, requested)?;
+        Some(BaiduContentResponse::Cached {
+            bytes: hit.bytes,
+            content_range: hit.content_range,
+            content_type: hit.content_type,
+        })
+    }
+
+    async fn schedule_next_range_prefetch(&self, id: i64, served: ByteRange, total_size: u64) {
+        if self.inner.range_prefetch_bytes == 0
+            || self.inner.range_cache_max_bytes == 0
+            || self.inner.range_cache_ttl.is_zero()
+        {
+            return;
+        }
+        let Some(start) = served
+            .end
+            .checked_add(1)
+            .filter(|start| *start < total_size)
+        else {
+            return;
+        };
+        let cache_capacity = u64::try_from(self.inner.range_cache_max_bytes).unwrap_or(u64::MAX);
+        let prefetch_bytes = self.inner.range_prefetch_bytes.min(cache_capacity);
+        if prefetch_bytes == 0 {
+            return;
+        }
+        let end = start
+            .saturating_add(prefetch_bytes.saturating_sub(1))
+            .min(total_size.saturating_sub(1));
+        let range = ByteRange { start, end };
+        {
+            let mut cache = self.inner.range_cache.lock().await;
+            cache.prune_expired(self.inner.range_cache_ttl);
+            if cache
+                .entries
+                .iter()
+                .any(|entry| entry.id == id && entry.range == range)
+                || cache.in_flight.len() >= MAX_RANGE_PREFETCH_IN_FLIGHT
+                || !cache.in_flight.insert((id, range))
+            {
+                return;
+            }
+        }
+
+        let cloud = self.clone();
+        tokio::spawn(async move {
+            let loaded = cloud.prefetch_range(id, range, total_size).await;
+            cloud.finish_range_prefetch(id, range, loaded).await;
+        });
+    }
+
+    async fn prefetch_range(
+        &self,
+        id: i64,
+        range: ByteRange,
+        total_size: u64,
+    ) -> Option<RangeCacheEntry> {
+        let header = format!("bytes={}-{}", range.start, range.end);
+        let response = self
+            .send_content_request(id, Method::GET, Some(&header))
+            .await
+            .ok()?;
+        if response.status() != StatusCode::PARTIAL_CONTENT {
+            return None;
+        }
+        let returned = response
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_content_range)?;
+        if returned != (range, total_size) {
+            return None;
+        }
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let expected_length =
+            usize::try_from(range.end.checked_sub(range.start)?.checked_add(1)?).ok()?;
+        if expected_length > self.inner.range_cache_max_bytes {
+            return None;
+        }
+        let bytes = response.bytes().await.ok()?;
+        if bytes.len() != expected_length {
+            return None;
+        }
+        Some(RangeCacheEntry {
+            id,
+            range,
+            total_size,
+            content_type,
+            bytes: Arc::from(bytes.as_ref()),
+            loaded_at: Instant::now(),
+        })
+    }
+
+    async fn finish_range_prefetch(
+        &self,
+        id: i64,
+        range: ByteRange,
+        loaded: Option<RangeCacheEntry>,
+    ) {
+        let mut cache = self.inner.range_cache.lock().await;
+        cache.in_flight.remove(&(id, range));
+        cache.prune_expired(self.inner.range_cache_ttl);
+        if let Some(entry) = loaded {
+            cache.insert(entry, self.inner.range_cache_max_bytes);
+        }
     }
 
     async fn find_entry(&self, id: i64) -> std::result::Result<CloudMediaEntry, BaiduCloudError> {
@@ -455,6 +756,92 @@ impl BaiduCloud {
         write_token(&self.inner.token_path, &token).map_err(|_| BaiduCloudError::Unavailable)?;
         Ok(token.access_token.clone())
     }
+}
+
+impl RangeCache {
+    fn prune_expired(&mut self, ttl: Duration) {
+        self.entries.retain(|entry| entry.loaded_at.elapsed() < ttl);
+        self.total_bytes = self.entries.iter().map(|entry| entry.bytes.len()).sum();
+    }
+
+    fn insert(&mut self, entry: RangeCacheEntry, max_bytes: usize) {
+        if let Some(position) = self
+            .entries
+            .iter()
+            .position(|current| current.id == entry.id && current.range == entry.range)
+            && let Some(replaced) = self.entries.remove(position)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(replaced.bytes.len());
+        }
+        self.total_bytes = self.total_bytes.saturating_add(entry.bytes.len());
+        self.entries.push_back(entry);
+        while self.total_bytes > max_bytes {
+            let Some(evicted) = self.entries.pop_front() else {
+                self.total_bytes = 0;
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes.len());
+        }
+    }
+
+    fn read(&mut self, id: i64, requested: ByteRange) -> Option<RangeCacheHit> {
+        let position = self.entries.iter().position(|entry| {
+            entry.id == id
+                && entry.range.start <= requested.start
+                && entry.range.end >= requested.end
+        })?;
+        let entry = self.entries.get(position)?;
+        let offset = usize::try_from(requested.start.checked_sub(entry.range.start)?).ok()?;
+        let length =
+            usize::try_from(requested.end.checked_sub(requested.start)?.checked_add(1)?).ok()?;
+        let end = offset.checked_add(length)?;
+        let hit = RangeCacheHit {
+            bytes: entry.bytes.get(offset..end)?.to_vec(),
+            content_range: format!(
+                "bytes {}-{}/{}",
+                requested.start, requested.end, entry.total_size
+            ),
+            content_type: entry.content_type.clone(),
+        };
+        let entry = self.entries.remove(position)?;
+        self.entries.push_back(entry);
+        Some(hit)
+    }
+}
+
+fn parse_bounded_range(value: &str) -> Option<ByteRange> {
+    let raw = value.trim().strip_prefix("bytes=")?;
+    if raw.contains(',') {
+        return None;
+    }
+    let (start, end) = raw.split_once('-')?;
+    if start.is_empty() || end.is_empty() {
+        return None;
+    }
+    let start = start.parse::<u64>().ok()?;
+    let end = end.parse::<u64>().ok()?;
+    (start <= end).then_some(ByteRange { start, end })
+}
+
+fn parse_content_range(value: &str) -> Option<(ByteRange, u64)> {
+    let raw = value.trim().strip_prefix("bytes ")?;
+    let (range, total_size) = raw.split_once('/')?;
+    let parsed = parse_bounded_range(&format!("bytes={range}"))?;
+    let total_size = total_size.parse::<u64>().ok()?;
+    (parsed.end < total_size).then_some((parsed, total_size))
+}
+
+fn validate_resolved_url(url: &Url) -> std::result::Result<(), BaiduCloudError> {
+    if url.scheme() != "https" || url.host_str().is_none() {
+        return Err(BaiduCloudError::Unavailable);
+    }
+    if url
+        .query_pairs()
+        .any(|(key, _)| key.eq_ignore_ascii_case("access_token"))
+    {
+        return Err(BaiduCloudError::Unavailable);
+    }
+    Ok(())
 }
 
 /// 启动一次设备码授权，并将令牌安全写入独立运行目录。
@@ -725,5 +1112,97 @@ mod tests {
             "/菠萝乐园"
         );
         assert!(normalize_root_path("我的网盘/菠萝乐园".to_owned()).is_err());
+    }
+
+    #[test]
+    fn 只解析单段有界_range_与有效_content_range() {
+        assert_eq!(
+            parse_bounded_range("bytes=10-19"),
+            Some(ByteRange { start: 10, end: 19 })
+        );
+        assert_eq!(
+            parse_content_range("bytes 10-19/100"),
+            Some((ByteRange { start: 10, end: 19 }, 100))
+        );
+        assert!(parse_bounded_range("bytes=10-").is_none());
+        assert!(parse_bounded_range("bytes=-10").is_none());
+        assert!(parse_bounded_range("bytes=0-1,4-5").is_none());
+        assert!(parse_content_range("bytes 10-100/100").is_none());
+    }
+
+    #[test]
+    fn 直链必须使用_https_且不能携带_access_token() {
+        assert!(
+            validate_resolved_url(
+                &Url::parse("https://xad0.baidupcs.com/file?sign=temporary").unwrap()
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_resolved_url(
+                &Url::parse("https://xad0.baidupcs.com/file?ACCESS_TOKEN=secret").unwrap()
+            )
+            .is_err()
+        );
+        assert!(
+            validate_resolved_url(&Url::parse("http://xad0.baidupcs.com/file").unwrap()).is_err()
+        );
+    }
+
+    #[test]
+    fn range_缓存按总字节数淘汰最旧块() {
+        let mut cache = RangeCache::default();
+        let cached = |id, start, bytes: &'static [u8]| RangeCacheEntry {
+            id,
+            range: ByteRange {
+                start,
+                end: start + bytes.len() as u64 - 1,
+            },
+            total_size: 100,
+            content_type: Some("video/mp4".to_owned()),
+            bytes: Arc::from(bytes),
+            loaded_at: Instant::now(),
+        };
+
+        cache.insert(cached(1, 0, b"1234"), 6);
+        cache.insert(cached(1, 4, b"5678"), 6);
+
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.entries.front().unwrap().range.start, 4);
+        assert_eq!(cache.total_bytes, 4);
+    }
+
+    #[test]
+    fn range_缓存可从预读块返回精确子区间并更新_lru() {
+        let mut cache = RangeCache::default();
+        cache.insert(
+            RangeCacheEntry {
+                id: 7,
+                range: ByteRange {
+                    start: 100,
+                    end: 107,
+                },
+                total_size: 1_000,
+                content_type: Some("video/mp4".to_owned()),
+                bytes: Arc::from(&b"abcdefgh"[..]),
+                loaded_at: Instant::now(),
+            },
+            64,
+        );
+
+        let hit = cache
+            .read(
+                7,
+                ByteRange {
+                    start: 102,
+                    end: 105,
+                },
+            )
+            .expect("子区间应命中预读缓存");
+
+        assert_eq!(hit.bytes, b"cdef");
+        assert_eq!(hit.content_range, "bytes 102-105/1000");
+        assert_eq!(hit.content_type.as_deref(), Some("video/mp4"));
+        assert_eq!(cache.total_bytes, 8);
     }
 }

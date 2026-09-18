@@ -4,26 +4,41 @@ import 'package:bobo_learning/domain/models/cloud_media_item.dart';
 import 'package:bobo_learning/domain/repositories/cloud_media_repository.dart';
 
 /// 百度网盘内容仓储默认实现。
-class CloudMediaRepositoryImpl implements CloudMediaRepository {
-  const CloudMediaRepositoryImpl({required this.apiService, required this.config});
+class CloudMediaRepositoryImpl implements CloudMediaRepository, CloudDirectLeaseRepository {
+  const CloudMediaRepositoryImpl({
+    required this.apiService,
+    required this.config,
+    this.httpHeadersProvider = _emptyHeaders,
+  });
 
   final CloudMediaApiService apiService;
   final AppConfig config;
+  final Map<String, String> Function() httpHeadersProvider;
 
   @override
   Future<List<CloudMediaItem>> fetchMedia(CloudMediaKind kind) async {
     final models = await apiService.fetchMedia(kind);
+    final httpHeaders = Map<String, String>.unmodifiable(httpHeadersProvider());
     final items = models
         .where((model) => model.kind == kind)
         .map(
           (model) => CloudMediaItem(
             id: model.id,
+            source: model.source,
             fileName: model.fileName,
             kind: model.kind,
             sizeBytes: model.sizeBytes,
             modifiedAt: model.modifiedAt,
             thumbnailUri: config.resolveResource(model.thumbnailUrl),
             contentUri: config.resolveResource(model.contentUrl),
+            directContentUri: config.resolveResource(model.directContentUrl),
+            edgeContentUri: model.edgeContentUrl == null
+                ? null
+                : config.resolveResource(model.edgeContentUrl!),
+            androidDirectLeaseUri: model.androidDirectLeaseUrl == null
+                ? null
+                : config.resolveResource(model.androidDirectLeaseUrl!),
+            httpHeaders: httpHeaders,
           ),
         )
         .toList(growable: true);
@@ -33,4 +48,25 @@ class CloudMediaRepositoryImpl implements CloudMediaRepository {
     });
     return List.unmodifiable(items);
   }
+
+  @override
+  Future<CloudDirectLease> fetchAndroidDirectLease(CloudMediaItem item) async {
+    final leaseUri = item.androidDirectLeaseUri;
+    if (leaseUri == null) {
+      throw const CloudMediaApiException('当前视频没有客户端直连入口');
+    }
+    final lease = await apiService.fetchAndroidDirectLease(leaseUri);
+    final streamUri = Uri.tryParse(lease.url);
+    if (streamUri == null || streamUri.scheme != 'https' || streamUri.host.isEmpty) {
+      throw const CloudMediaApiException('客户端直连地址不是有效的 HTTPS 地址');
+    }
+    return CloudDirectLease(
+      streamUri: streamUri,
+      httpHeaders: Map.unmodifiable(<String, String>{'Cookie': lease.cookie}),
+      // 兼容尚未发布新字段的服务端；发布后以服务端裁掉私有尾部的长度为准。
+      playableSizeBytes: lease.playableSizeBytes ?? item.sizeBytes,
+    );
+  }
 }
+
+Map<String, String> _emptyHeaders() => const {};

@@ -44,6 +44,9 @@ class PlaybackSnapshot {
 abstract class PlaybackController extends ChangeNotifier {
   PlaybackSnapshot get snapshot;
 
+  /// 原生平台画面不能与相邻页面同时驻留，切换时需要独占显示并及时释放。
+  bool get usesExclusiveVideoView => false;
+
   Widget buildVideo();
 
   /// 设置播放器未输出首帧时显示的封面。
@@ -59,8 +62,26 @@ abstract class PlaybackController extends ChangeNotifier {
   Future<void> setVolume(double volume) async {}
 
   Future<void> seekTo(Duration position);
+
+  /// 在路由退出前等待底层画面和解码器完整释放。
+  Future<void> release() async {
+    dispose();
+  }
 }
 
 abstract interface class PlaybackControllerFactory {
   PlaybackController create(Uri streamUri, {Uri? hlsUri});
+}
+
+/// 支持请求头与备用地址的播放控制器工厂；基础工厂仍可保持原有实现。
+abstract interface class ConfigurablePlaybackControllerFactory
+    implements PlaybackControllerFactory {
+  PlaybackController createWithOptions(
+    Uri streamUri, {
+    Uri? hlsUri,
+    Map<String, String> httpHeaders = const <String, String>{},
+    int? sourceLengthBytes,
+    Uri? fallbackStreamUri,
+    Map<String, String> fallbackHttpHeaders = const <String, String>{},
+  });
 }

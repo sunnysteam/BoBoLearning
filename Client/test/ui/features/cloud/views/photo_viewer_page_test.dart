@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 void main() {
   late ui.Image image;
@@ -32,6 +33,7 @@ void main() {
       modifiedAt: 0,
       thumbnailUri: Uri.parse('https://test.invalid/thumb/$index'),
       contentUri: Uri.parse('https://test.invalid/photo/$index'),
+      directContentUri: Uri.parse('https://test.invalid/direct/$index'),
     ),
   );
 
@@ -271,6 +273,11 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(find.text('1 / 1'), findsOneWidget);
+    expect(find.byKey(const Key('照片顶部液态玻璃组')), findsOneWidget);
+    expect(find.byKey(const Key('照片返回玻璃按钮')), findsOneWidget);
+    expect(find.byKey(const Key('照片标题玻璃容器')), findsOneWidget);
+    expect(find.byKey(const Key('照片序号玻璃容器')), findsOneWidget);
+    expect(find.byType(GlassContainer), findsNWidgets(3));
     expect(find.byKey(const Key('上一张照片按钮')), findsNothing);
     expect(find.byKey(const Key('下一张照片按钮')), findsNothing);
     expect(tester.takeException(), isNull);

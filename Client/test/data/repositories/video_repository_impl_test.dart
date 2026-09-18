@@ -31,6 +31,7 @@ void main() {
     final repository = VideoRepositoryImpl(
       apiService: VideoApiService(client: client, apiBaseUri: config.apiBaseUri),
       config: config,
+      httpHeadersProvider: () => const {'Authorization': 'Bearer test-token'},
     );
 
     final result = await repository.fetchVideos();
@@ -48,5 +49,6 @@ void main() {
       Uri.parse('https://learning.example/server/api/v1/videos/1/hls/v1/index.m3u8'),
     );
     expect(result.single.folderPath, '颜色启蒙');
+    expect(result.single.httpHeaders, {'Authorization': 'Bearer test-token'});
   });
 }

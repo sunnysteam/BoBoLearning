@@ -1,0 +1,1851 @@
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    env, fmt, fs, io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, bail};
+use futures_util::{StreamExt, stream};
+use reqwest::{
+    Client, Method, Response, StatusCode, Url,
+    header::{
+        ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, COOKIE, HeaderMap, HeaderValue, RANGE,
+        REFERER, SET_COOKIE, USER_AGENT,
+    },
+};
+use serde::{Deserialize, Deserializer, de::DeserializeOwned};
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+
+use crate::{
+    cloud::{CloudContentResponse, CloudMediaItem, CloudMediaKind},
+    edge::EdgeRelay,
+};
+
+const API_BASE_URL: &str = "https://drive-pc.quark.cn/1/clouddrive/";
+const ACCOUNT_INFO_URL: &str = "https://pan.quark.cn/account/info";
+const REFERER_VALUE: &str = "https://pan.quark.cn/";
+const USER_AGENT_VALUE: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/3.14.2 Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch";
+const PAGE_SIZE: usize = 200;
+const DEFAULT_CATALOG_CACHE_SECS: u64 = 60;
+const DEFAULT_LINK_CACHE_SECS: u64 = 120;
+const MAX_RECURSIVE_DIRECTORIES: usize = 10_000;
+const MP4_PROBE_BYTES: u64 = 1024 * 1024;
+const MP4_TRAILING_PROBE_BYTES: u64 = 128;
+const PARALLEL_STREAM_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
+const PARALLEL_STREAM_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+const PARALLEL_STREAM_CONCURRENCY: usize = 3;
+const PARALLEL_STREAM_ATTEMPTS: usize = 3;
+
+/// 已通过夸克目录接口校验的只读媒体条目。
+#[derive(Clone, Debug)]
+struct QuarkMediaEntry {
+    item: CloudMediaItem,
+    thumbnail_source: Option<Url>,
+}
+
+/// 不包含上游 URL、文件名或 Cookie 的安全错误。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QuarkCloudError {
+    NotFound,
+    Unauthorized,
+    RootNotFound,
+    RateLimited,
+    Unavailable,
+}
+
+impl fmt::Display for QuarkCloudError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::NotFound => "没有找到这个夸克网盘文件",
+            Self::Unauthorized => "夸克网盘登录已失效，请重新复制 Cookie",
+            Self::RootNotFound => "夸克网盘目标目录不存在",
+            Self::RateLimited => "夸克网盘访问过于频繁，请稍后再试",
+            Self::Unavailable => "夸克网盘暂时不可用，请稍后再试",
+        })
+    }
+}
+
+impl std::error::Error for QuarkCloudError {}
+
+/// 夸克网盘只读客户端，统一管理 Cookie 滚动续期、目录缓存与 Range 代理。
+#[derive(Clone)]
+pub struct QuarkCloud {
+    inner: Arc<QuarkCloudInner>,
+}
+
+struct QuarkCloudInner {
+    api_client: Client,
+    media_client: Client,
+    api_base_url: Url,
+    account_info_url: Url,
+    root_path: String,
+    cookie_store: CookieStore,
+    api_request_lock: Mutex<()>,
+    catalog_load_lock: Mutex<()>,
+    catalog: Mutex<CatalogCache>,
+    cache_ttl: Duration,
+    resolved_links: Mutex<HashMap<String, ResolvedLinkCacheEntry>>,
+    link_cache_ttl: Duration,
+    playable_sizes: Mutex<HashMap<String, PlayableSizeCacheEntry>>,
+    edge_relay: Option<EdgeRelay>,
+}
+
+/// 仅提供给受签名保护的边缘节点，不进入浏览器或普通媒体列表响应。
+pub struct QuarkEdgeLease {
+    pub url: Url,
+    pub puus: String,
+}
+
+/// Android 客户端直连租约；额外提供剔除手机私有尾部后的真实可播放长度。
+pub struct QuarkAndroidLease {
+    pub url: Url,
+    pub puus: String,
+    pub playable_size: u64,
+}
+
+#[derive(Default)]
+struct CatalogCache {
+    loaded_at: Option<Instant>,
+    entries: Vec<QuarkMediaEntry>,
+}
+
+#[derive(Clone)]
+struct ResolvedLinkCacheEntry {
+    url: Url,
+    loaded_at: Instant,
+}
+
+#[derive(Clone, Copy)]
+struct PlayableSizeCacheEntry {
+    source_size: u64,
+    playable_size: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SanitizedRange {
+    Full { start: u64, end: u64 },
+    Partial { start: u64, end: u64 },
+    Unsatisfiable,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ByteRange {
+    start: u64,
+    end: u64,
+}
+
+#[derive(Clone)]
+struct CookieStore {
+    path: PathBuf,
+    values: Arc<Mutex<BTreeMap<String, String>>>,
+}
+
+#[derive(Deserialize)]
+struct ApiEnvelope<T> {
+    #[serde(default)]
+    code: Value,
+    #[serde(default)]
+    message: String,
+    data: Option<T>,
+}
+
+#[derive(Deserialize)]
+struct AccountData {
+    #[serde(default)]
+    nickname: String,
+}
+
+#[derive(Deserialize)]
+struct PathInfo {
+    fid: String,
+}
+
+#[derive(Deserialize)]
+struct ListData {
+    #[serde(default)]
+    list: Vec<ListEntry>,
+}
+
+#[derive(Clone, Deserialize)]
+struct ListEntry {
+    fid: String,
+    #[serde(default)]
+    file_name: String,
+    #[serde(default)]
+    size: i64,
+    #[serde(default)]
+    updated_at: i64,
+    #[serde(default)]
+    dir: bool,
+    #[serde(default)]
+    file_type: i32,
+    #[serde(default, deserialize_with = "deserialize_string_or_default")]
+    obj_category: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_default")]
+    format_type: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_default")]
+    thumbnail: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_default")]
+    big_thumbnail: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_default")]
+    preview_url: String,
+}
+
+#[derive(Deserialize)]
+struct DownloadInfo {
+    download_url: String,
+}
+
+impl QuarkCloud {
+    /// 接口回归使用固定目录快照，不读取真实 Cookie 或请求外部网盘。
+    #[cfg(test)]
+    pub(crate) async fn with_cached_items_for_tests(items: Vec<CloudMediaItem>) -> Self {
+        let cloud = Self::build(
+            "/test".into(),
+            CookieStore {
+                path: PathBuf::new(),
+                values: Arc::new(Mutex::new(BTreeMap::new())),
+            },
+            Url::parse("http://127.0.0.1:1/").unwrap(),
+            Url::parse("http://127.0.0.1:1/account").unwrap(),
+            Duration::from_secs(3600),
+            Duration::from_secs(60),
+            None,
+        )
+        .unwrap();
+        *cloud.inner.catalog.lock().await = CatalogCache {
+            loaded_at: Some(Instant::now()),
+            entries: items
+                .into_iter()
+                .map(|item| QuarkMediaEntry {
+                    item,
+                    thumbnail_source: None,
+                })
+                .collect(),
+        };
+        cloud
+    }
+
+    /// 根据环境变量初始化；未启用时返回 `None`。
+    pub async fn from_env() -> Result<Option<Self>> {
+        if !parse_bool_env("BOBO_QUARK_ENABLED", false)? {
+            return Ok(None);
+        }
+
+        let root_path = normalize_root_path(
+            env::var("BOBO_QUARK_ROOT_PATH").unwrap_or_else(|_| "/菠萝乐园".to_owned()),
+        )?;
+        let cookie_path = env::var_os("BOBO_QUARK_COOKIE_PATH")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("quark-auth")
+                    .join("cookie.txt")
+            });
+        let cache_secs = parse_u64_env("BOBO_QUARK_CACHE_SECS", DEFAULT_CATALOG_CACHE_SECS)?;
+        let link_cache_secs = parse_u64_env("BOBO_QUARK_LINK_CACHE_SECS", DEFAULT_LINK_CACHE_SECS)?;
+        let cookie_store = CookieStore::load(cookie_path).await?;
+        let edge_relay = EdgeRelay::from_env()?;
+        Self::build(
+            root_path,
+            cookie_store,
+            Url::parse(API_BASE_URL).expect("固定夸克 API 地址应有效"),
+            Url::parse(ACCOUNT_INFO_URL).expect("固定夸克账户地址应有效"),
+            Duration::from_secs(cache_secs),
+            Duration::from_secs(link_cache_secs),
+            edge_relay,
+        )
+        .map(Some)
+    }
+
+    fn build(
+        root_path: String,
+        cookie_store: CookieStore,
+        api_base_url: Url,
+        account_info_url: Url,
+        cache_ttl: Duration,
+        link_cache_ttl: Duration,
+        edge_relay: Option<EdgeRelay>,
+    ) -> Result<Self> {
+        let api_client = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .build()
+            .context("无法初始化夸克网盘 API 客户端")?;
+        let media_client = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::limited(10))
+            .build()
+            .context("无法初始化夸克网盘媒体客户端")?;
+        Ok(Self {
+            inner: Arc::new(QuarkCloudInner {
+                api_client,
+                media_client,
+                api_base_url,
+                account_info_url,
+                root_path,
+                cookie_store,
+                api_request_lock: Mutex::new(()),
+                catalog_load_lock: Mutex::new(()),
+                catalog: Mutex::new(CatalogCache::default()),
+                cache_ttl,
+                resolved_links: Mutex::new(HashMap::new()),
+                link_cache_ttl,
+                playable_sizes: Mutex::new(HashMap::new()),
+                edge_relay,
+            }),
+        })
+    }
+
+    pub fn root_path(&self) -> &str {
+        &self.inner.root_path
+    }
+
+    /// 递归返回目标目录下的指定媒体类型，并按文件名倒序稳定排列。
+    pub async fn list_media(
+        &self,
+        kind: CloudMediaKind,
+    ) -> std::result::Result<Vec<CloudMediaItem>, QuarkCloudError> {
+        let mut items = self
+            .load_catalog(false)
+            .await?
+            .into_iter()
+            .filter(|entry| entry.item.kind == kind)
+            .map(|entry| entry.item)
+            .collect::<Vec<_>>();
+        sort_by_file_name_desc(&mut items);
+        Ok(items)
+    }
+
+    pub async fn ensure_entry(&self, id: &str) -> std::result::Result<(), QuarkCloudError> {
+        self.find_entry(id).await.map(|_| ())
+    }
+
+    pub fn supports_edge_direct(&self) -> bool {
+        self.inner.edge_relay.is_some()
+    }
+
+    /// 为已登录用户生成不包含夸克凭据的短时边缘播放地址。
+    pub async fn edge_content_url(
+        &self,
+        id: &str,
+    ) -> std::result::Result<Option<Url>, QuarkCloudError> {
+        self.ensure_entry(id).await?;
+        self.inner
+            .edge_relay
+            .as_ref()
+            .map(|relay| {
+                relay
+                    .playback_url(id)
+                    .map_err(|_| QuarkCloudError::Unavailable)
+            })
+            .transpose()
+    }
+
+    /// 校验 Worker 的内部请求；失败时不透露票据、文件或凭据是否存在。
+    pub fn verify_edge_resolve_request(
+        &self,
+        id: &str,
+        expires: u64,
+        ticket: &str,
+        force_refresh: bool,
+        headers: &HeaderMap,
+    ) -> bool {
+        self.inner.edge_relay.as_ref().is_some_and(|relay| {
+            relay.verify_resolve_request(id, expires, ticket, force_refresh, headers)
+        })
+    }
+
+    /// 获取边缘节点单次回源所需的最小凭据，只暴露 `__puus`。
+    pub async fn edge_lease(
+        &self,
+        id: &str,
+        force_refresh: bool,
+    ) -> std::result::Result<QuarkEdgeLease, QuarkCloudError> {
+        self.ensure_entry(id).await?;
+        let url = self.resolve_download_url(id, force_refresh).await?;
+        let puus = self
+            .inner
+            .cookie_store
+            .value("__puus")
+            .await
+            .filter(|value| !value.is_empty())
+            .ok_or(QuarkCloudError::Unauthorized)?;
+        Ok(QuarkEdgeLease { url, puus })
+    }
+
+    /// 获取 Android 客户端直连所需信息。可播放长度由服务端统一探测，避免播放器
+    /// 读取华为等设备写入 MP4 尾部的私有调试数据。
+    pub async fn android_lease(
+        &self,
+        id: &str,
+        force_refresh: bool,
+    ) -> std::result::Result<QuarkAndroidLease, QuarkCloudError> {
+        let entry = self.find_entry(id).await?;
+        let url = self.resolve_download_url(id, force_refresh).await?;
+        let playable_size = self
+            .resolve_playable_size(&entry, url.clone())
+            .await
+            .unwrap_or_else(|| u64::try_from(entry.item.size_bytes).unwrap_or_default());
+        let puus = self
+            .inner
+            .cookie_store
+            .value("__puus")
+            .await
+            .filter(|value| !value.is_empty())
+            .ok_or(QuarkCloudError::Unauthorized)?;
+        Ok(QuarkAndroidLease {
+            url,
+            puus,
+            playable_size,
+        })
+    }
+
+    /// 代理夸克缩略图；上游拒绝 HEAD 时改用 GET，Axum 会自动移除响应体。
+    pub async fn proxy_thumbnail(
+        &self,
+        id: &str,
+        method: Method,
+    ) -> std::result::Result<Response, QuarkCloudError> {
+        let mut entry = self.find_entry(id).await?;
+        let upstream_method = if method == Method::HEAD {
+            Method::GET
+        } else {
+            method
+        };
+        for attempt in 0..2 {
+            let source = match entry.thumbnail_source.clone() {
+                Some(source) => source,
+                None if entry.item.kind == CloudMediaKind::Photo => {
+                    self.resolve_download_url(id, attempt > 0).await?
+                }
+                None => return Err(QuarkCloudError::NotFound),
+            };
+            let response = self
+                .send_media_request(upstream_method.clone(), source, None)
+                .await?;
+            if attempt == 0 && is_stale_media_status(response.status()) {
+                self.inner.resolved_links.lock().await.remove(id);
+                entry = self
+                    .load_catalog(true)
+                    .await?
+                    .into_iter()
+                    .find(|candidate| candidate.item.id == id)
+                    .ok_or(QuarkCloudError::NotFound)?;
+                continue;
+            }
+            return Ok(response);
+        }
+        Err(QuarkCloudError::Unavailable)
+    }
+
+    /// 代理原始图片或视频；同时裁掉部分手机 MP4 末尾的私有调试数据。
+    pub async fn proxy_content(
+        &self,
+        id: &str,
+        method: Method,
+        range: Option<&str>,
+    ) -> std::result::Result<CloudContentResponse, QuarkCloudError> {
+        let entry = self.find_entry(id).await?;
+        let mut url = self.resolve_download_url(id, false).await?;
+        for attempt in 0..2 {
+            let playable_size = self
+                .resolve_playable_size(&entry, url.clone())
+                .await
+                .unwrap_or_else(|| u64::try_from(entry.item.size_bytes).unwrap_or_default());
+            let sanitized = (entry.item.kind == CloudMediaKind::Video && playable_size > 0)
+                .then(|| sanitize_range(range, playable_size));
+            if method == Method::GET
+                && let Some(plan) = sanitized
+                && stream_range_length(plan) >= PARALLEL_STREAM_THRESHOLD_BYTES
+            {
+                return Ok(self.parallel_content_response(
+                    id,
+                    plan,
+                    playable_size,
+                    video_content_type(&entry.item.file_name),
+                ));
+            }
+            let upstream_method = if matches!(sanitized, Some(SanitizedRange::Unsatisfiable)) {
+                Method::HEAD
+            } else {
+                method.clone()
+            };
+            let upstream_range = match sanitized {
+                Some(plan) => sanitized_range_header(plan),
+                None => range.map(str::to_owned),
+            };
+            let response = self
+                .send_media_request(upstream_method, url.clone(), upstream_range.as_deref())
+                .await?;
+            if attempt == 0 && is_stale_media_status(response.status()) {
+                self.inner.resolved_links.lock().await.remove(id);
+                url = self.resolve_download_url(id, true).await?;
+                continue;
+            }
+            return Ok(match sanitized {
+                Some(plan) => {
+                    let (response, status_override) =
+                        rewrite_sanitized_response(response, plan, playable_size);
+                    CloudContentResponse::Upstream {
+                        response,
+                        status_override,
+                    }
+                }
+                None => CloudContentResponse::Upstream {
+                    response,
+                    status_override: None,
+                },
+            });
+        }
+        Err(QuarkCloudError::Unavailable)
+    }
+
+    fn parallel_content_response(
+        &self,
+        id: &str,
+        range: SanitizedRange,
+        total_size: u64,
+        content_type: Option<String>,
+    ) -> CloudContentResponse {
+        let (start, end, status, content_range) = match range {
+            SanitizedRange::Full { start, end } => (start, end, StatusCode::OK, None),
+            SanitizedRange::Partial { start, end } => (
+                start,
+                end,
+                StatusCode::PARTIAL_CONTENT,
+                Some(format!("bytes {start}-{end}/{total_size}")),
+            ),
+            SanitizedRange::Unsatisfiable => unreachable!("无法满足的 Range 不会进入并发流"),
+        };
+        let chunks = split_byte_range(start, end, PARALLEL_STREAM_CHUNK_BYTES);
+        let cloud = self.clone();
+        let id = id.to_owned();
+        let stream = stream::iter(chunks)
+            .map(move |chunk| {
+                let cloud = cloud.clone();
+                let id = id.clone();
+                async move { cloud.fetch_parallel_chunk(&id, chunk).await }
+            })
+            .buffered(PARALLEL_STREAM_CONCURRENCY);
+        CloudContentResponse::Streamed {
+            stream: Box::pin(stream),
+            status,
+            content_length: end - start + 1,
+            content_range,
+            content_type,
+        }
+    }
+
+    async fn fetch_parallel_chunk(
+        &self,
+        id: &str,
+        range: ByteRange,
+    ) -> std::result::Result<Vec<u8>, io::Error> {
+        let header = format!("bytes={}-{}", range.start, range.end);
+        for attempt in 0..PARALLEL_STREAM_ATTEMPTS {
+            let is_last_attempt = attempt + 1 == PARALLEL_STREAM_ATTEMPTS;
+            let url = match self.resolve_download_url(id, attempt > 0).await {
+                Ok(url) => url,
+                Err(_) if !is_last_attempt => {
+                    wait_before_parallel_retry(attempt).await;
+                    continue;
+                }
+                Err(_) => return Err(parallel_stream_error()),
+            };
+            let response = match self
+                .send_media_request(Method::GET, url, Some(&header))
+                .await
+            {
+                Ok(response) => response,
+                Err(_) if !is_last_attempt => {
+                    self.inner.resolved_links.lock().await.remove(id);
+                    wait_before_parallel_retry(attempt).await;
+                    continue;
+                }
+                Err(_) => return Err(parallel_stream_error()),
+            };
+            if is_stale_media_status(response.status())
+                || response.status().is_server_error()
+                || response.status() == StatusCode::TOO_MANY_REQUESTS
+            {
+                self.inner.resolved_links.lock().await.remove(id);
+                if !is_last_attempt {
+                    wait_before_parallel_retry(attempt).await;
+                    continue;
+                }
+            }
+            if response.status() != StatusCode::PARTIAL_CONTENT {
+                return Err(parallel_stream_error());
+            }
+            let returned = response
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(parse_content_range)
+                .ok_or_else(parallel_stream_error)?;
+            if returned.0 != range || returned.1 <= range.end {
+                return Err(parallel_stream_error());
+            }
+            let expected_length = usize::try_from(range.end - range.start + 1)
+                .map_err(|_| parallel_stream_error())?;
+            if let Some(length) = response.content_length()
+                && length != expected_length as u64
+            {
+                return Err(parallel_stream_error());
+            }
+            let bytes = match response.bytes().await {
+                Ok(bytes) => bytes,
+                Err(_) if !is_last_attempt => {
+                    self.inner.resolved_links.lock().await.remove(id);
+                    wait_before_parallel_retry(attempt).await;
+                    continue;
+                }
+                Err(_) => return Err(parallel_stream_error()),
+            };
+            if bytes.len() != expected_length {
+                return Err(parallel_stream_error());
+            }
+            return Ok(bytes.to_vec());
+        }
+        Err(parallel_stream_error())
+    }
+
+    async fn resolve_playable_size(&self, entry: &QuarkMediaEntry, url: Url) -> Option<u64> {
+        let source_size = u64::try_from(entry.item.size_bytes).ok()?;
+        if entry.item.kind != CloudMediaKind::Video
+            || extension(&entry.item.file_name).as_deref() != Some("mp4")
+            || source_size < 32
+        {
+            return Some(source_size);
+        }
+        if let Some(cached) = self.inner.playable_sizes.lock().await.get(&entry.item.id)
+            && cached.source_size == source_size
+        {
+            return Some(cached.playable_size);
+        }
+
+        let probe_end = source_size.saturating_sub(1).min(MP4_PROBE_BYTES - 1);
+        let probe_range = format!("bytes=0-{probe_end}");
+        let probe = self
+            .send_media_request(Method::GET, url.clone(), Some(&probe_range))
+            .await
+            .ok()?;
+        if !matches!(probe.status(), StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
+            return None;
+        }
+        let bytes = probe.bytes().await.ok()?;
+        let candidate = detect_mp4_media_end(&bytes, source_size).unwrap_or(source_size);
+        let playable_size = if candidate < source_size {
+            let trailing_end = candidate
+                .saturating_add(MP4_TRAILING_PROBE_BYTES - 1)
+                .min(source_size - 1);
+            let trailing_range = format!("bytes={candidate}-{trailing_end}");
+            let trailing = self
+                .send_media_request(Method::GET, url, Some(&trailing_range))
+                .await
+                .ok()?;
+            let trailing_bytes = trailing.bytes().await.ok()?;
+            if is_huawei_debug_video_trailer(&trailing_bytes) {
+                candidate
+            } else {
+                source_size
+            }
+        } else {
+            source_size
+        };
+        self.inner.playable_sizes.lock().await.insert(
+            entry.item.id.clone(),
+            PlayableSizeCacheEntry {
+                source_size,
+                playable_size,
+            },
+        );
+        Some(playable_size)
+    }
+
+    async fn send_media_request(
+        &self,
+        method: Method,
+        url: Url,
+        range: Option<&str>,
+    ) -> std::result::Result<Response, QuarkCloudError> {
+        validate_quark_url(&url)?;
+        let cookie = self.inner.cookie_store.header().await;
+        let mut request = self
+            .inner
+            .media_client
+            .request(method, url)
+            .header(COOKIE, cookie)
+            .header(REFERER, REFERER_VALUE)
+            .header(USER_AGENT, USER_AGENT_VALUE);
+        if let Some(value) = range {
+            request = request.header(RANGE, value);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|_| QuarkCloudError::Unavailable)?;
+        self.inner
+            .cookie_store
+            .merge_response_headers(response.headers())
+            .await
+            .map_err(|_| QuarkCloudError::Unavailable)?;
+        Ok(response)
+    }
+
+    async fn resolve_download_url(
+        &self,
+        id: &str,
+        force_refresh: bool,
+    ) -> std::result::Result<Url, QuarkCloudError> {
+        if !force_refresh {
+            let mut cache = self.inner.resolved_links.lock().await;
+            cache.retain(|_, entry| entry.loaded_at.elapsed() < self.inner.link_cache_ttl);
+            if let Some(entry) = cache.get(id) {
+                return Ok(entry.url.clone());
+            }
+        }
+
+        let data: Vec<DownloadInfo> = self
+            .send_api(
+                Method::POST,
+                "file/download",
+                &[("pr", "ucpro"), ("fr", "pc"), ("uc_param_str", "")],
+                Some(json!({ "fids": [id] })),
+            )
+            .await?;
+        let source = data
+            .into_iter()
+            .next()
+            .filter(|item| !item.download_url.is_empty())
+            .ok_or(QuarkCloudError::NotFound)?;
+        let url = Url::parse(&source.download_url).map_err(|_| QuarkCloudError::Unavailable)?;
+        validate_quark_url(&url)?;
+        if !self.inner.link_cache_ttl.is_zero() {
+            self.inner.resolved_links.lock().await.insert(
+                id.to_owned(),
+                ResolvedLinkCacheEntry {
+                    url: url.clone(),
+                    loaded_at: Instant::now(),
+                },
+            );
+        }
+        Ok(url)
+    }
+
+    async fn find_entry(&self, id: &str) -> std::result::Result<QuarkMediaEntry, QuarkCloudError> {
+        if let Some(entry) = self
+            .load_catalog(false)
+            .await?
+            .into_iter()
+            .find(|entry| entry.item.id == id)
+        {
+            return Ok(entry);
+        }
+        self.load_catalog(true)
+            .await?
+            .into_iter()
+            .find(|entry| entry.item.id == id)
+            .ok_or(QuarkCloudError::NotFound)
+    }
+
+    async fn load_catalog(
+        &self,
+        force_refresh: bool,
+    ) -> std::result::Result<Vec<QuarkMediaEntry>, QuarkCloudError> {
+        if !force_refresh && let Some(entries) = self.cached_catalog().await {
+            return Ok(entries);
+        }
+        let _load_guard = self.inner.catalog_load_lock.lock().await;
+        if !force_refresh && let Some(entries) = self.cached_catalog().await {
+            return Ok(entries);
+        }
+        let entries = self.fetch_catalog().await?;
+        let mut cache = self.inner.catalog.lock().await;
+        cache.loaded_at = Some(Instant::now());
+        cache.entries = entries.clone();
+        Ok(entries)
+    }
+
+    async fn cached_catalog(&self) -> Option<Vec<QuarkMediaEntry>> {
+        let cache = self.inner.catalog.lock().await;
+        cache
+            .loaded_at
+            .is_some_and(|loaded| loaded.elapsed() < self.inner.cache_ttl)
+            .then(|| cache.entries.clone())
+    }
+
+    async fn fetch_catalog(&self) -> std::result::Result<Vec<QuarkMediaEntry>, QuarkCloudError> {
+        self.check_account().await?;
+        let paths: Vec<Option<PathInfo>> = self
+            .send_api(
+                Method::POST,
+                "file/info/path_list",
+                &[("pr", "ucpro"), ("fr", "pc")],
+                Some(json!({
+                    "file_path": [self.inner.root_path.as_str()],
+                    "namespace": "0"
+                })),
+            )
+            .await?;
+        let root_fid = paths
+            .into_iter()
+            .flatten()
+            .next()
+            .map(|path| path.fid)
+            .filter(|fid| !fid.is_empty())
+            .ok_or(QuarkCloudError::RootNotFound)?;
+
+        let mut entries = Vec::new();
+        let mut directories = VecDeque::from([root_fid]);
+        let mut visited = HashSet::new();
+        while let Some(directory) = directories.pop_front() {
+            if !visited.insert(directory.clone()) {
+                continue;
+            }
+            if visited.len() > MAX_RECURSIVE_DIRECTORIES {
+                return Err(QuarkCloudError::Unavailable);
+            }
+            let mut page = 1usize;
+            loop {
+                let page_value = page.to_string();
+                let size_value = PAGE_SIZE.to_string();
+                let data: ListData = self
+                    .send_api(
+                        Method::GET,
+                        "file/sort",
+                        &[
+                            ("pr", "ucpro"),
+                            ("fr", "pc"),
+                            ("uc_param_str", ""),
+                            ("pdir_fid", directory.as_str()),
+                            ("_page", page_value.as_str()),
+                            ("_size", size_value.as_str()),
+                            ("_fetch_total", "1"),
+                            ("_fetch_sub_dirs", "0"),
+                            ("fetch_all_file", "1"),
+                        ],
+                        None,
+                    )
+                    .await?;
+                let count = data.list.len();
+                for item in data.list {
+                    if item.is_directory() {
+                        if !item.fid.is_empty() {
+                            directories.push_back(item.fid);
+                        }
+                    } else if let Some(entry) = item.into_media_entry() {
+                        entries.push(entry);
+                    }
+                }
+                if count < PAGE_SIZE {
+                    break;
+                }
+                page = page.checked_add(1).ok_or(QuarkCloudError::Unavailable)?;
+            }
+        }
+        sort_quark_entries(&mut entries);
+        Ok(entries)
+    }
+
+    async fn check_account(&self) -> std::result::Result<(), QuarkCloudError> {
+        let data: AccountData = self
+            .send_json_url(
+                Method::GET,
+                self.inner.account_info_url.clone(),
+                &[("fr", "pc"), ("platform", "pc")],
+                None,
+            )
+            .await?;
+        if data.nickname.is_empty() {
+            return Err(QuarkCloudError::Unauthorized);
+        }
+        Ok(())
+    }
+
+    async fn send_api<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        relative_path: &str,
+        query: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> std::result::Result<T, QuarkCloudError> {
+        let url = self
+            .inner
+            .api_base_url
+            .join(relative_path)
+            .map_err(|_| QuarkCloudError::Unavailable)?;
+        self.send_json_url(method, url, query, body).await
+    }
+
+    async fn send_json_url<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        url: Url,
+        query: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> std::result::Result<T, QuarkCloudError> {
+        validate_quark_url(&url)?;
+        let _request_guard = self.inner.api_request_lock.lock().await;
+        let mut last_error = QuarkCloudError::Unavailable;
+        for attempt in 0..2 {
+            let cookie = self.inner.cookie_store.header().await;
+            let mut request = self
+                .inner
+                .api_client
+                .request(method.clone(), url.clone())
+                .query(query)
+                .header(COOKIE, cookie)
+                .header(REFERER, REFERER_VALUE)
+                .header(USER_AGENT, USER_AGENT_VALUE);
+            if let Some(payload) = body.as_ref() {
+                request = request.json(payload);
+            }
+            let response = request
+                .send()
+                .await
+                .map_err(|_| QuarkCloudError::Unavailable)?;
+            let status = response.status();
+            let headers = response.headers().clone();
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|_| QuarkCloudError::Unavailable)?;
+            let cookie_changed = self
+                .inner
+                .cookie_store
+                .merge_response_headers(&headers)
+                .await
+                .map_err(|_| QuarkCloudError::Unavailable)?;
+            let decoded = serde_json::from_slice::<ApiEnvelope<T>>(&bytes);
+            match decoded {
+                Ok(envelope) if status.is_success() && api_code_is_success(&envelope.code) => {
+                    return envelope.data.ok_or(QuarkCloudError::Unavailable);
+                }
+                Ok(envelope) => {
+                    last_error = classify_api_error(
+                        status,
+                        api_code_number(&envelope.code),
+                        &envelope.message,
+                    );
+                }
+                Err(_) => {
+                    last_error = classify_api_error(status, -1, "");
+                }
+            }
+            if attempt == 0
+                && (cookie_changed
+                    || is_retryable_auth_status(status)
+                    || last_error == QuarkCloudError::Unauthorized)
+            {
+                continue;
+            }
+            break;
+        }
+        Err(last_error)
+    }
+}
+
+impl CookieStore {
+    async fn load(path: PathBuf) -> Result<Self> {
+        let raw = tokio::fs::read_to_string(&path).await.with_context(|| {
+            format!(
+                "夸克 Cookie 文件不存在，请先粘贴完整 Cookie：{}",
+                path.display()
+            )
+        })?;
+        let values = parse_cookie_header(&raw)?;
+        Ok(Self {
+            path,
+            values: Arc::new(Mutex::new(values)),
+        })
+    }
+
+    async fn header(&self) -> String {
+        let values = self.values.lock().await;
+        serialize_cookie_header(&values)
+    }
+
+    async fn value(&self, name: &str) -> Option<String> {
+        self.values.lock().await.get(name).cloned()
+    }
+
+    async fn merge_response_headers(&self, headers: &HeaderMap) -> Result<bool> {
+        let updates = headers
+            .get_all(SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .filter_map(parse_set_cookie)
+            .collect::<Vec<_>>();
+        if updates.is_empty() {
+            return Ok(false);
+        }
+        let mut values = self.values.lock().await;
+        let mut changed = false;
+        for update in updates {
+            if update.remove {
+                changed |= values.remove(&update.name).is_some();
+            } else if values.get(&update.name) != Some(&update.value) {
+                values.insert(update.name, update.value);
+                changed = true;
+            }
+        }
+        if changed {
+            persist_cookie_file(&self.path, &serialize_cookie_header(&values))?;
+        }
+        Ok(changed)
+    }
+}
+
+struct CookieUpdate {
+    name: String,
+    value: String,
+    remove: bool,
+}
+
+impl ListEntry {
+    fn is_directory(&self) -> bool {
+        self.dir || (self.file_type == 0 && self.obj_category.is_empty())
+    }
+
+    fn into_media_entry(self) -> Option<QuarkMediaEntry> {
+        let kind = media_kind(&self)?;
+        let thumbnail_source = [
+            self.big_thumbnail.as_str(),
+            self.thumbnail.as_str(),
+            self.preview_url.as_str(),
+        ]
+        .into_iter()
+        .find(|value| !value.is_empty())
+        .and_then(|value| Url::parse(value).ok())
+        .filter(|url| validate_quark_url(url).is_ok());
+        if self.fid.is_empty() || self.file_name.is_empty() {
+            return None;
+        }
+        Some(QuarkMediaEntry {
+            item: CloudMediaItem {
+                id: self.fid,
+                file_name: self.file_name,
+                size_bytes: self.size,
+                modified_at: normalize_timestamp(self.updated_at),
+                kind,
+            },
+            thumbnail_source,
+        })
+    }
+}
+
+fn media_kind(entry: &ListEntry) -> Option<CloudMediaKind> {
+    match entry.obj_category.to_ascii_lowercase().as_str() {
+        "video" => Some(CloudMediaKind::Video),
+        "image" | "photo" => Some(CloudMediaKind::Photo),
+        _ => match extension(&entry.file_name).as_deref() {
+            Some("mp4" | "m4v" | "mov" | "mkv" | "webm") => Some(CloudMediaKind::Video),
+            Some("jpg" | "jpeg" | "png" | "webp" | "gif" | "heic" | "heif") => {
+                Some(CloudMediaKind::Photo)
+            }
+            _ if entry.format_type.starts_with("video/") => Some(CloudMediaKind::Video),
+            _ if entry.format_type.starts_with("image/") => Some(CloudMediaKind::Photo),
+            _ => None,
+        },
+    }
+}
+
+fn extension(file_name: &str) -> Option<String> {
+    file_name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+}
+
+fn normalize_timestamp(value: i64) -> i64 {
+    if value > 10_000_000_000 {
+        value / 1_000
+    } else {
+        value
+    }
+}
+
+fn deserialize_string_or_default<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn sort_quark_entries(entries: &mut [QuarkMediaEntry]) {
+    entries.sort_by(|left, right| natord::compare(&right.item.file_name, &left.item.file_name));
+}
+
+fn sort_by_file_name_desc(items: &mut [CloudMediaItem]) {
+    items.sort_by(|left, right| natord::compare(&right.file_name, &left.file_name));
+}
+
+fn api_code_is_success(code: &Value) -> bool {
+    code.as_i64() == Some(0)
+        || code
+            .as_str()
+            .is_some_and(|value| value == "0" || value.eq_ignore_ascii_case("ok"))
+}
+
+fn api_code_number(code: &Value) -> i64 {
+    code.as_i64()
+        .or_else(|| code.as_str()?.parse().ok())
+        .unwrap_or(-1)
+}
+
+fn classify_api_error(status: StatusCode, code: i64, message: &str) -> QuarkCloudError {
+    let normalized = message.to_ascii_lowercase();
+    if is_retryable_auth_status(status)
+        || normalized.contains("login")
+        || normalized.contains("guest")
+        || normalized.contains("unauthorized")
+        || normalized.contains("st invalid")
+    {
+        QuarkCloudError::Unauthorized
+    } else if status == StatusCode::TOO_MANY_REQUESTS
+        || normalized.contains("too many")
+        || normalized.contains("frequency")
+        || code == 429
+    {
+        QuarkCloudError::RateLimited
+    } else {
+        QuarkCloudError::Unavailable
+    }
+}
+
+fn is_retryable_auth_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::PRECONDITION_FAILED
+    )
+}
+
+fn is_stale_media_status(status: StatusCode) -> bool {
+    is_retryable_auth_status(status)
+}
+
+fn validate_quark_url(url: &Url) -> std::result::Result<(), QuarkCloudError> {
+    let Some(host) = url.host_str() else {
+        return Err(QuarkCloudError::Unavailable);
+    };
+    #[cfg(test)]
+    if url.scheme() == "http" && matches!(host, "127.0.0.1" | "localhost") {
+        return Ok(());
+    }
+    if url.scheme() != "https" || !(host == "quark.cn" || host.ends_with(".quark.cn")) {
+        return Err(QuarkCloudError::Unavailable);
+    }
+    Ok(())
+}
+
+fn detect_mp4_media_end(probe: &[u8], source_size: u64) -> Option<u64> {
+    if probe.get(4..8) != Some(b"ftyp") {
+        return None;
+    }
+    let mut offset = 0usize;
+    let mut saw_moov = false;
+    while offset.checked_add(8)? <= probe.len() {
+        let mut atom_size = u64::from(u32::from_be_bytes(
+            probe.get(offset..offset + 4)?.try_into().ok()?,
+        ));
+        let atom_type = probe.get(offset + 4..offset + 8)?;
+        let mut header_size = 8u64;
+        if atom_size == 1 {
+            atom_size = u64::from_be_bytes(probe.get(offset + 8..offset + 16)?.try_into().ok()?);
+            header_size = 16;
+        } else if atom_size == 0 {
+            atom_size = source_size.checked_sub(u64::try_from(offset).ok()?)?;
+        }
+        if atom_size < header_size {
+            return None;
+        }
+        if atom_type == b"moov" {
+            saw_moov = true;
+        }
+        if atom_type == b"mdat" && saw_moov {
+            let media_end = u64::try_from(offset).ok()?.checked_add(atom_size)?;
+            return (media_end <= source_size).then_some(media_end);
+        }
+        let next = u64::try_from(offset).ok()?.checked_add(atom_size)?;
+        if next > u64::try_from(probe.len()).ok()? {
+            break;
+        }
+        offset = usize::try_from(next).ok()?;
+    }
+    None
+}
+
+fn is_huawei_debug_video_trailer(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"model")
+        && bytes
+            .windows(b"debugVideoInfo".len())
+            .any(|window| window == b"debugVideoInfo")
+}
+
+fn sanitize_range(range: Option<&str>, playable_size: u64) -> SanitizedRange {
+    let Some(raw) = range.map(str::trim) else {
+        return SanitizedRange::Full {
+            start: 0,
+            end: playable_size - 1,
+        };
+    };
+    let Some((unit, value)) = raw.split_once('=') else {
+        return SanitizedRange::Unsatisfiable;
+    };
+    if !unit.eq_ignore_ascii_case("bytes") || value.contains(',') {
+        return SanitizedRange::Unsatisfiable;
+    }
+    let Some((start, end)) = value.split_once('-') else {
+        return SanitizedRange::Unsatisfiable;
+    };
+    if start.is_empty() {
+        let Ok(suffix) = end.parse::<u64>() else {
+            return SanitizedRange::Unsatisfiable;
+        };
+        if suffix == 0 {
+            return SanitizedRange::Unsatisfiable;
+        }
+        return SanitizedRange::Partial {
+            start: playable_size.saturating_sub(suffix),
+            end: playable_size - 1,
+        };
+    }
+    let Ok(start) = start.parse::<u64>() else {
+        return SanitizedRange::Unsatisfiable;
+    };
+    if start >= playable_size {
+        return SanitizedRange::Unsatisfiable;
+    }
+    let end = if end.is_empty() {
+        playable_size - 1
+    } else {
+        let Ok(end) = end.parse::<u64>() else {
+            return SanitizedRange::Unsatisfiable;
+        };
+        end.min(playable_size - 1)
+    };
+    if end < start {
+        return SanitizedRange::Unsatisfiable;
+    }
+    SanitizedRange::Partial { start, end }
+}
+
+fn sanitized_range_header(range: SanitizedRange) -> Option<String> {
+    match range {
+        SanitizedRange::Full { start, end } | SanitizedRange::Partial { start, end } => {
+            Some(format!("bytes={start}-{end}"))
+        }
+        SanitizedRange::Unsatisfiable => None,
+    }
+}
+
+fn stream_range_length(range: SanitizedRange) -> u64 {
+    match range {
+        SanitizedRange::Full { start, end } | SanitizedRange::Partial { start, end } => {
+            end.saturating_sub(start).saturating_add(1)
+        }
+        SanitizedRange::Unsatisfiable => 0,
+    }
+}
+
+fn split_byte_range(start: u64, end: u64, chunk_size: u64) -> Vec<ByteRange> {
+    if chunk_size == 0 || start > end {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    let mut cursor = start;
+    loop {
+        let chunk_end = cursor.saturating_add(chunk_size - 1).min(end);
+        chunks.push(ByteRange {
+            start: cursor,
+            end: chunk_end,
+        });
+        if chunk_end == end {
+            break;
+        }
+        cursor = chunk_end + 1;
+    }
+    chunks
+}
+
+fn parse_content_range(value: &str) -> Option<(ByteRange, u64)> {
+    let raw = value.trim().strip_prefix("bytes ")?;
+    let (range, total) = raw.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let start = start.parse::<u64>().ok()?;
+    let end = end.parse::<u64>().ok()?;
+    let total = total.parse::<u64>().ok()?;
+    (start <= end && end < total).then_some((ByteRange { start, end }, total))
+}
+
+fn parallel_stream_error() -> io::Error {
+    io::Error::other("夸克视频分片读取失败")
+}
+
+async fn wait_before_parallel_retry(attempt: usize) {
+    tokio::time::sleep(Duration::from_millis(150 * (attempt as u64 + 1))).await;
+}
+
+fn video_content_type(file_name: &str) -> Option<String> {
+    let value = match extension(file_name).as_deref()? {
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        _ => return None,
+    };
+    Some(value.to_owned())
+}
+
+fn rewrite_sanitized_response(
+    mut response: Response,
+    range: SanitizedRange,
+    playable_size: u64,
+) -> (Response, Option<StatusCode>) {
+    if !matches!(
+        response.status(),
+        StatusCode::OK | StatusCode::PARTIAL_CONTENT
+    ) {
+        return (response, None);
+    }
+    response
+        .headers_mut()
+        .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    match range {
+        SanitizedRange::Full { .. } => {
+            response.headers_mut().remove(CONTENT_RANGE);
+            response.headers_mut().insert(
+                CONTENT_LENGTH,
+                HeaderValue::from_str(&playable_size.to_string()).expect("视频长度应是有效响应头"),
+            );
+        }
+        SanitizedRange::Partial { start, end } => {
+            response.headers_mut().insert(
+                CONTENT_LENGTH,
+                HeaderValue::from_str(&(end - start + 1).to_string())
+                    .expect("Range 长度应是有效响应头"),
+            );
+            response.headers_mut().insert(
+                CONTENT_RANGE,
+                HeaderValue::from_str(&format!("bytes {start}-{end}/{playable_size}"))
+                    .expect("Content-Range 应是有效响应头"),
+            );
+        }
+        SanitizedRange::Unsatisfiable => {
+            response
+                .headers_mut()
+                .insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+            response.headers_mut().insert(
+                CONTENT_RANGE,
+                HeaderValue::from_str(&format!("bytes */{playable_size}"))
+                    .expect("416 Content-Range 应是有效响应头"),
+            );
+        }
+    }
+    let status_override = match range {
+        SanitizedRange::Full { .. } => StatusCode::OK,
+        SanitizedRange::Partial { .. } => StatusCode::PARTIAL_CONTENT,
+        SanitizedRange::Unsatisfiable => StatusCode::RANGE_NOT_SATISFIABLE,
+    };
+    (response, Some(status_override))
+}
+
+fn parse_cookie_header(raw: &str) -> Result<BTreeMap<String, String>> {
+    let trimmed = raw
+        .trim_matches(['\r', '\n'])
+        .strip_prefix('\u{feff}')
+        .unwrap_or(raw.trim_matches(['\r', '\n']));
+    if trimmed.contains(['\r', '\n']) {
+        bail!("夸克 Cookie 必须完整放在同一行");
+    }
+    let values = trimmed
+        .trim()
+        .split(';')
+        .filter_map(|part| {
+            let (name, value) = part.trim().split_once('=')?;
+            let name = name.trim();
+            (!name.is_empty()).then(|| (name.to_owned(), value.trim().to_owned()))
+        })
+        .collect::<BTreeMap<_, _>>();
+    if values.is_empty() {
+        bail!("夸克 Cookie 文件为空或格式不正确");
+    }
+    reqwest::header::HeaderValue::from_str(&serialize_cookie_header(&values))
+        .context("夸克 Cookie 包含非法请求头字符")?;
+    Ok(values)
+}
+
+fn serialize_cookie_header(values: &BTreeMap<String, String>) -> String {
+    values
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn parse_set_cookie(raw: &str) -> Option<CookieUpdate> {
+    let mut segments = raw.split(';');
+    let (name, value) = segments.next()?.trim().split_once('=')?;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let remove = value.is_empty()
+        || segments.any(|segment| {
+            segment
+                .trim()
+                .to_ascii_lowercase()
+                .strip_prefix("max-age=")
+                .is_some_and(|value| value.trim() == "0")
+        });
+    Some(CookieUpdate {
+        name: name.to_owned(),
+        value: value.trim().to_owned(),
+        remove,
+    })
+}
+
+fn persist_cookie_file(path: &Path, value: &str) -> Result<()> {
+    fs::write(path, value).with_context(|| format!("无法持久化夸克 Cookie：{}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("无法收紧夸克 Cookie 文件权限：{}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn normalize_root_path(value: String) -> Result<String> {
+    let normalized = value.trim().trim_end_matches('/');
+    if normalized.is_empty() || !normalized.starts_with('/') {
+        bail!("BOBO_QUARK_ROOT_PATH 必须是以 / 开头的网盘绝对路径");
+    }
+    Ok(normalized.to_owned())
+}
+
+fn parse_bool_env(name: &str, default: bool) -> Result<bool> {
+    match env::var(name) {
+        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" => Ok(false),
+            _ => bail!("{name} 必须是 true 或 false"),
+        },
+        Err(env::VarError::NotPresent) => Ok(default),
+        Err(error) => Err(error).with_context(|| format!("读取 {name} 失败")),
+    }
+}
+
+fn parse_u64_env(name: &str, default: u64) -> Result<u64> {
+    match env::var(name) {
+        Ok(value) => value
+            .parse::<u64>()
+            .with_context(|| format!("{name} 必须是非负整数")),
+        Err(env::VarError::NotPresent) => Ok(default),
+        Err(error) => Err(error).with_context(|| format!("读取 {name} 失败")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashMap, sync::Arc};
+
+    use axum::{
+        Json, Router,
+        body::Body,
+        extract::{Query, State},
+        http::{HeaderMap as AxumHeaderMap, HeaderValue as AxumHeaderValue, StatusCode},
+        response::Response as AxumResponse,
+        routing::{get, post},
+    };
+    use reqwest::header::{CONTENT_RANGE, HeaderMap, HeaderValue, SET_COOKIE};
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[derive(Clone)]
+    struct MockQuarkState {
+        base_url: String,
+        media_cookie: Arc<std::sync::Mutex<String>>,
+        media_range: Arc<std::sync::Mutex<String>>,
+        media_ranges: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[test]
+    fn 兼容账户接口字符串成功码与目录接口数字成功码() {
+        let account: ApiEnvelope<AccountData> = serde_json::from_value(json!({
+            "code": "OK",
+            "data": {"nickname": "测试账号"}
+        }))
+        .unwrap();
+        let listing: ApiEnvelope<ListData> = serde_json::from_value(json!({
+            "code": 0,
+            "data": {"list": []}
+        }))
+        .unwrap();
+
+        assert!(api_code_is_success(&account.code));
+        assert!(api_code_is_success(&listing.code));
+        assert!(!api_code_is_success(&json!(429)));
+        assert_eq!(api_code_number(&json!("429")), 429);
+    }
+
+    async fn mock_account() -> (
+        [(reqwest::header::HeaderName, &'static str); 1],
+        Json<Value>,
+    ) {
+        (
+            [(SET_COOKIE, "__puus=account-refreshed; Path=/; HttpOnly")],
+            Json(json!({"code": 0, "data": {"nickname": "测试账号"}})),
+        )
+    }
+
+    async fn mock_path_list() -> Json<Value> {
+        Json(json!({"code": 0, "data": [{"fid": "root"}]}))
+    }
+
+    async fn mock_file_list(
+        State(state): State<MockQuarkState>,
+        Query(query): Query<HashMap<String, String>>,
+    ) -> Json<Value> {
+        let list = if query.get("pdir_fid").map(String::as_str) == Some("root") {
+            json!([
+                {"fid":"child","file_name":"课程","dir":true,"file_type":0},
+                {"fid":"photo","file_name":"照片.png","dir":false,"file_type":1,"obj_category":"image","size":8,"updated_at":1700000000000_i64,"thumbnail":format!("{}/media/thumbnail", state.base_url)}
+            ])
+        } else {
+            json!([
+                {"fid":"video","file_name":"课程.mp4","dir":false,"file_type":1,"obj_category":"video","size":9 * 1024 * 1024,"updated_at":1700000000_i64,"thumbnail":format!("{}/media/thumbnail", state.base_url)}
+            ])
+        };
+        Json(json!({"code": 0, "data": {"list": list}}))
+    }
+
+    async fn mock_download(
+        State(state): State<MockQuarkState>,
+    ) -> (
+        [(reqwest::header::HeaderName, &'static str); 1],
+        Json<Value>,
+    ) {
+        (
+            [(SET_COOKIE, "__puus=download-refreshed; Path=/; HttpOnly")],
+            Json(json!({
+                "code": 0,
+                "data": [{"download_url": format!("{}/media/video", state.base_url)}]
+            })),
+        )
+    }
+
+    async fn mock_media(
+        State(state): State<MockQuarkState>,
+        headers: AxumHeaderMap,
+    ) -> AxumResponse {
+        *state.media_cookie.lock().unwrap() = headers
+            .get(COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let range = headers
+            .get(RANGE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        *state.media_range.lock().unwrap() = range.clone();
+        state.media_ranges.lock().unwrap().push(range.clone());
+        let (start, end) = range
+            .strip_prefix("bytes=")
+            .and_then(|value| value.split_once('-'))
+            .and_then(|(start, end)| Some((start.parse::<u64>().ok()?, end.parse::<u64>().ok()?)))
+            .unwrap_or((0, 0));
+        let body = (start..=end)
+            .map(|offset| b'0' + u8::try_from(offset % 10).unwrap())
+            .collect::<Vec<_>>();
+        let mut response = AxumResponse::new(Body::from(body));
+        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+        response.headers_mut().insert(
+            CONTENT_RANGE,
+            AxumHeaderValue::from_str(&format!("bytes {start}-{end}/{}", 9 * 1024 * 1024)).unwrap(),
+        );
+        response
+    }
+
+    async fn start_mock_quark() -> (MockQuarkState, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let state = MockQuarkState {
+            base_url,
+            media_cookie: Arc::new(std::sync::Mutex::new(String::new())),
+            media_range: Arc::new(std::sync::Mutex::new(String::new())),
+            media_ranges: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+        let app = Router::new()
+            .route("/account/info", get(mock_account))
+            .route("/1/clouddrive/file/info/path_list", post(mock_path_list))
+            .route("/1/clouddrive/file/sort", get(mock_file_list))
+            .route("/1/clouddrive/file/download", post(mock_download))
+            .route("/media/video", get(mock_media))
+            .with_state(state.clone());
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (state, handle)
+    }
+
+    #[test]
+    fn cookie_解析保留等号并拒绝多行内容() {
+        let values = parse_cookie_header("\u{feff}alpha=1; token=a+b/c==; __puus=old\r\n").unwrap();
+        assert_eq!(values["token"], "a+b/c==");
+        assert!(parse_cookie_header("alpha=1\nbeta=2").is_err());
+    }
+
+    #[tokio::test]
+    async fn set_cookie_自动替换并持久化短期凭据() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("cookie.txt");
+        fs::write(&path, "alpha=1; __puus=old").unwrap();
+        let store = CookieStore::load(path.clone()).await.unwrap();
+        let mut headers = HeaderMap::new();
+        headers.append(
+            SET_COOKIE,
+            HeaderValue::from_static("__puus=new-value; Path=/; Secure; HttpOnly"),
+        );
+
+        assert!(store.merge_response_headers(&headers).await.unwrap());
+        assert_eq!(store.header().await, "__puus=new-value; alpha=1");
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            "__puus=new-value; alpha=1"
+        );
+    }
+
+    #[tokio::test]
+    async fn max_age_为零时删除失效_cookie() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("cookie.txt");
+        fs::write(&path, "alpha=1; expired=old").unwrap();
+        let store = CookieStore::load(path).await.unwrap();
+        let mut headers = HeaderMap::new();
+        headers.append(
+            SET_COOKIE,
+            HeaderValue::from_static("expired=; Max-Age=0; Path=/"),
+        );
+
+        assert!(store.merge_response_headers(&headers).await.unwrap());
+        assert_eq!(store.header().await, "alpha=1");
+    }
+
+    #[test]
+    fn 只接受夸克_https_资源地址() {
+        assert!(
+            validate_quark_url(&Url::parse("https://dl-pc-zb.drive.quark.cn/file").unwrap())
+                .is_ok()
+        );
+        assert!(validate_quark_url(&Url::parse("http://drive.quark.cn/file").unwrap()).is_err());
+        assert!(validate_quark_url(&Url::parse("https://example.com/file").unwrap()).is_err());
+    }
+
+    #[test]
+    fn 媒体类型优先使用对象分类并兼容扩展名() {
+        let entry = |name: &str, category: &str| ListEntry {
+            fid: "fid".to_owned(),
+            file_name: name.to_owned(),
+            size: 1,
+            updated_at: 1,
+            dir: false,
+            file_type: 1,
+            obj_category: category.to_owned(),
+            format_type: String::new(),
+            thumbnail: String::new(),
+            big_thumbnail: String::new(),
+            preview_url: String::new(),
+        };
+        assert_eq!(
+            media_kind(&entry("课程.bin", "video")),
+            Some(CloudMediaKind::Video)
+        );
+        assert_eq!(
+            media_kind(&entry("照片.HEIC", "")),
+            Some(CloudMediaKind::Photo)
+        );
+        assert_eq!(
+            media_kind(&entry("照片.heic", "")),
+            Some(CloudMediaKind::Photo)
+        );
+    }
+
+    #[test]
+    fn 识别_moov_在前且_mdat_后追加华为调试数据的_mp4() {
+        let mut probe = Vec::new();
+        probe.extend_from_slice(&24u32.to_be_bytes());
+        probe.extend_from_slice(b"ftyp");
+        probe.extend_from_slice(&[0; 16]);
+        probe.extend_from_slice(&8u32.to_be_bytes());
+        probe.extend_from_slice(b"moov");
+        probe.extend_from_slice(&16u32.to_be_bytes());
+        probe.extend_from_slice(b"mdat");
+        probe.extend_from_slice(&[1; 8]);
+        probe.extend_from_slice(b"modelJADAL50buildVersion4.2.0debugVideoInfo");
+
+        assert_eq!(detect_mp4_media_end(&probe, 96), Some(48));
+        assert!(is_huawei_debug_video_trailer(&probe[48..]));
+        assert!(!is_huawei_debug_video_trailer(b"free ordinary metadata"));
+    }
+
+    #[test]
+    fn 裁剪_mp4_后保留单段_range_语义() {
+        assert_eq!(
+            sanitize_range(None, 100),
+            SanitizedRange::Full { start: 0, end: 99 }
+        );
+        assert_eq!(
+            sanitize_range(Some("bytes=10-"), 100),
+            SanitizedRange::Partial { start: 10, end: 99 }
+        );
+        assert_eq!(
+            sanitize_range(Some("bytes=90-120"), 100),
+            SanitizedRange::Partial { start: 90, end: 99 }
+        );
+        assert_eq!(
+            sanitize_range(Some("bytes=-8"), 100),
+            SanitizedRange::Partial { start: 92, end: 99 }
+        );
+        assert_eq!(
+            sanitize_range(Some("bytes=100-"), 100),
+            SanitizedRange::Unsatisfiable
+        );
+    }
+
+    #[test]
+    fn 大范围按顺序拆成固定大小分片() {
+        assert_eq!(
+            split_byte_range(2, 10, 4),
+            vec![
+                ByteRange { start: 2, end: 5 },
+                ByteRange { start: 6, end: 9 },
+                ByteRange { start: 10, end: 10 },
+            ]
+        );
+        assert_eq!(
+            stream_range_length(SanitizedRange::Partial { start: 2, end: 10 }),
+            9
+        );
+        assert_eq!(
+            parse_content_range("bytes 2-5/10"),
+            Some((ByteRange { start: 2, end: 5 }, 10))
+        );
+    }
+
+    #[tokio::test]
+    async fn 递归目录与_range_代理自动使用并持久化最新_cookie() {
+        let (mock, server) = start_mock_quark().await;
+        let directory = tempdir().unwrap();
+        let cookie_path = directory.path().join("cookie.txt");
+        fs::write(&cookie_path, "session=base; __puus=old").unwrap();
+        let cloud = QuarkCloud::build(
+            "/菠萝乐园".to_owned(),
+            CookieStore::load(cookie_path.clone()).await.unwrap(),
+            Url::parse(&format!("{}/1/clouddrive/", mock.base_url)).unwrap(),
+            Url::parse(&format!("{}/account/info", mock.base_url)).unwrap(),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            None,
+        )
+        .unwrap();
+
+        let videos = cloud.list_media(CloudMediaKind::Video).await.unwrap();
+        let photos = cloud.list_media(CloudMediaKind::Photo).await.unwrap();
+        assert_eq!(videos.len(), 1);
+        assert_eq!(videos[0].id, "video");
+        assert_eq!(photos.len(), 1);
+        assert_eq!(photos[0].id, "photo");
+        assert_eq!(photos[0].modified_at, 1_700_000_000);
+
+        let content = cloud
+            .proxy_content("video", Method::GET, Some("bytes=2-5"))
+            .await
+            .unwrap();
+        let response = match content {
+            CloudContentResponse::Upstream {
+                response,
+                status_override,
+            } => {
+                assert_eq!(status_override, Some(StatusCode::PARTIAL_CONTENT));
+                response
+            }
+            CloudContentResponse::Cached { .. } | CloudContentResponse::Streamed { .. } => {
+                panic!("夸克小 Range 应直接转发上游响应")
+            }
+        };
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        let body = response.bytes().await.unwrap();
+        assert_eq!(&body[..], b"2345");
+        assert_eq!(*mock.media_range.lock().unwrap(), "bytes=2-5");
+        assert!(
+            mock.media_cookie
+                .lock()
+                .unwrap()
+                .contains("__puus=download-refreshed")
+        );
+        let persisted = fs::read_to_string(cookie_path).unwrap();
+        assert!(persisted.contains("session=base"));
+        assert!(persisted.contains("__puus=download-refreshed"));
+        assert!(!persisted.contains("__puus=old"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn 大视频_range_通过三个并发分片按序返回() {
+        let (mock, server) = start_mock_quark().await;
+        let directory = tempdir().unwrap();
+        let cookie_path = directory.path().join("cookie.txt");
+        fs::write(&cookie_path, "session=base").unwrap();
+        let cloud = QuarkCloud::build(
+            "/菠萝乐园".to_owned(),
+            CookieStore::load(cookie_path).await.unwrap(),
+            Url::parse(&format!("{}/1/clouddrive/", mock.base_url)).unwrap(),
+            Url::parse(&format!("{}/account/info", mock.base_url)).unwrap(),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            None,
+        )
+        .unwrap();
+
+        let content = cloud
+            .proxy_content("video", Method::GET, Some("bytes=0-9437183"))
+            .await
+            .unwrap();
+        let (mut stream, status, length, content_range) = match content {
+            CloudContentResponse::Streamed {
+                stream,
+                status,
+                content_length,
+                content_range,
+                ..
+            } => (stream, status, content_length, content_range),
+            _ => panic!("大 Range 应启用并发分片"),
+        };
+        let mut received = 0usize;
+        let mut chunk_count = 0usize;
+        while let Some(chunk) = stream.next().await {
+            received += chunk.unwrap().len();
+            chunk_count += 1;
+        }
+
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(length, 9 * 1024 * 1024);
+        assert_eq!(content_range.as_deref(), Some("bytes 0-9437183/9437184"));
+        assert_eq!(received, 9 * 1024 * 1024);
+        assert_eq!(chunk_count, 3);
+        let ranges = mock.media_ranges.lock().unwrap();
+        assert!(ranges.contains(&"bytes=0-4194303".to_owned()));
+        assert!(ranges.contains(&"bytes=4194304-8388607".to_owned()));
+        assert!(ranges.contains(&"bytes=8388608-9437183".to_owned()));
+        server.abort();
+    }
+}

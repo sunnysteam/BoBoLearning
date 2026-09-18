@@ -42,6 +42,7 @@ CloudMediaItem _item(String id, String fileName) {
     modifiedAt: 20,
     thumbnailUri: Uri.parse('https://example.test/thumb/$id'),
     contentUri: Uri.parse('https://example.test/content/$id'),
+    directContentUri: Uri.parse('https://example.test/direct/$id'),
   );
 }
 

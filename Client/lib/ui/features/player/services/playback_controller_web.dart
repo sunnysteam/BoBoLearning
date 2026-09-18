@@ -21,7 +21,14 @@ extension type _Hls._(JSObject _) implements JSObject {
 }
 
 /// Web 端直接使用浏览器原生 video 元素，避免等待插件的 canplay 初始化门槛。
-PlaybackController createPlatformPlaybackController(Uri streamUri, {Uri? hlsUri}) {
+PlaybackController createPlatformPlaybackController(
+  Uri streamUri, {
+  Uri? hlsUri,
+  Map<String, String> httpHeaders = const <String, String>{},
+  int? sourceLengthBytes,
+  Uri? fallbackStreamUri,
+  Map<String, String> fallbackHttpHeaders = const <String, String>{},
+}) {
   return NativeWebPlaybackController(streamUri, hlsUri: hlsUri);
 }
 
@@ -288,14 +295,16 @@ class NativeWebPlaybackController extends PlaybackController {
       _setBuffering(false);
     });
     _listen('waiting', (_) {
-      if (_playRequested) {
+      if (_playRequested && !_isAtOrNearPlaybackEnd) {
         _setBuffering(true);
       }
     });
     _listen('stalled', (_) {
       // stalled 只表示浏览器暂时没有继续取到网络数据；当本地缓冲仍足够播放时，
       // Chromium 不一定再次触发 playing，不能据此一直显示缓冲遮罩。
-      if (_playRequested && _videoElement.readyState < web.HTMLMediaElement.HAVE_FUTURE_DATA) {
+      if (_playRequested &&
+          !_isAtOrNearPlaybackEnd &&
+          _videoElement.readyState < web.HTMLMediaElement.HAVE_FUTURE_DATA) {
         _setBuffering(true);
       }
     });
@@ -341,11 +350,24 @@ class NativeWebPlaybackController extends PlaybackController {
   }
 
   void _setBuffering(bool value) {
-    if (_disposed || _isBuffering == value) {
+    if (_disposed) {
       return;
     }
-    _isBuffering = value;
+    // Chromium 在媒体抵达结尾前可能先派发 waiting/stalled，随后才派发 ended。
+    // 不让这段极短的事件窗口把结束画面切成缓冲层，避免原生 video 与 Flutter
+    // 控制层连续重组时留下旧图层。
+    final resolved = value && !_isCompleted && !_videoElement.ended && !_isAtOrNearPlaybackEnd;
+    if (_isBuffering == resolved) {
+      return;
+    }
+    _isBuffering = resolved;
     _notify();
+  }
+
+  bool get _isAtOrNearPlaybackEnd {
+    final duration = _videoElement.duration;
+    final position = _videoElement.currentTime;
+    return duration.isFinite && duration > 0 && position.isFinite && position >= duration - 0.35;
   }
 
   void _handlePlaybackProgress() {
@@ -356,6 +378,9 @@ class NativeWebPlaybackController extends PlaybackController {
         !_videoElement.paused &&
         _videoElement.readyState >= web.HTMLMediaElement.HAVE_FUTURE_DATA) {
       _isPlaying = true;
+      _isBuffering = false;
+    }
+    if (_isAtOrNearPlaybackEnd) {
       _isBuffering = false;
     }
     // timeupdate 同时驱动进度条，因此即使缓冲状态没有变化也要通知界面。

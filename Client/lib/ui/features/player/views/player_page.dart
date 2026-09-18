@@ -1,7 +1,12 @@
 import 'dart:async';
 
+import 'package:bobo_learning/domain/models/favorite_item.dart';
 import 'package:bobo_learning/domain/models/video_item.dart';
+import 'package:bobo_learning/ui/core/app_theme.dart';
 import 'package:bobo_learning/ui/core/immersive_viewer.dart';
+import 'package:bobo_learning/ui/core/system_ui.dart';
+import 'package:bobo_learning/ui/features/comments/widgets/media_actions.dart';
+import 'package:bobo_learning/ui/features/player/services/fullscreen_controller.dart';
 import 'package:bobo_learning/ui/features/player/services/playback_controller.dart';
 import 'package:bobo_learning/ui/features/player/view_models/player_view_model.dart';
 import 'package:flutter/foundation.dart';
@@ -12,12 +17,18 @@ class PlayerPage extends StatefulWidget {
     required this.viewModel,
     this.title = '菠萝早教',
     this.desktopNavigationEnabled = kIsWeb,
+    this.fullscreenController,
+    this.favoriteCategory = FavoriteCategory.earlyLearning,
+    this.favoriteSource = 'local',
     super.key,
   });
 
   final PlayerViewModel viewModel;
   final String title;
   final bool desktopNavigationEnabled;
+  final FullscreenController? fullscreenController;
+  final FavoriteCategory favoriteCategory;
+  final String favoriteSource;
 
   @override
   State<PlayerPage> createState() => _PlayerPageState();
@@ -25,18 +36,30 @@ class PlayerPage extends StatefulWidget {
 
 class _PlayerPageState extends State<PlayerPage> {
   late final PageController _pageController;
+  late final FullscreenController _fullscreenController;
+  late final bool _ownsFullscreenController;
   PlaybackController? _observedController;
   Timer? _hideControlsTimer;
   Timer? _slowBufferingTimer;
   bool _controlsVisible = true;
   bool _isBufferingSlow = false;
+  bool _observedWasCompleted = false;
+  bool _autoAdvanceInProgress = false;
+  bool _isPageTransitionInProgress = false;
+  bool _isExiting = false;
+  bool _allowPop = false;
+  bool _commentsOpen = false;
   Duration? _dragPosition;
   DateTime? _lastBoundaryMessageAt;
 
   @override
   void initState() {
     super.initState();
+    unawaited(restoreViewerSystemUi());
     _pageController = PageController(initialPage: widget.viewModel.currentIndex);
+    _ownsFullscreenController = widget.fullscreenController == null;
+    _fullscreenController = widget.fullscreenController ?? createFullscreenController();
+    _fullscreenController.addListener(_handleFullscreenChanged);
     widget.viewModel.addListener(_syncPlaybackController);
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       await widget.viewModel.initialize();
@@ -50,11 +73,76 @@ class _PlayerPageState extends State<PlayerPage> {
   void dispose() {
     _hideControlsTimer?.cancel();
     _slowBufferingTimer?.cancel();
+    _fullscreenController.removeListener(_handleFullscreenChanged);
+    if (_ownsFullscreenController) {
+      _fullscreenController.dispose();
+    }
     widget.viewModel.removeListener(_syncPlaybackController);
     _observedController?.removeListener(_handlePlaybackChanged);
     _pageController.dispose();
     widget.viewModel.dispose();
+    unawaited(restoreAppSystemUi());
     super.dispose();
+  }
+
+  void _handleFullscreenChanged() {
+    if (!_fullscreenController.isFullscreen) {
+      unawaited(restoreViewerSystemUi());
+    }
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  Future<void> _toggleFullscreen() async {
+    _showControls();
+    try {
+      if (_fullscreenController.isFullscreen) {
+        await _fullscreenController.exit();
+      } else {
+        await _fullscreenController.enter();
+      }
+    } on Object {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(const SnackBar(content: Text('当前环境无法进入全屏，请检查浏览器权限')));
+      }
+    }
+  }
+
+  Future<void> _handleBack() async {
+    if (_fullscreenController.isFullscreen) {
+      await _fullscreenController.exit();
+      return;
+    }
+    await _exitPlayer();
+  }
+
+  Future<void> _exitPlayer() async {
+    if (_isExiting || !mounted) {
+      return;
+    }
+    setState(() {
+      _isExiting = true;
+      _controlsVisible = false;
+    });
+
+    // 先提交一帧不含 PlatformView 的画面，再释放原生播放器。
+    await WidgetsBinding.instance.endOfFrame;
+    await widget.viewModel.releaseForExit();
+    if (!mounted) {
+      return;
+    }
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted) {
+      return;
+    }
+    setState(() => _allowPop = true);
+    await WidgetsBinding.instance.endOfFrame;
+    if (mounted) {
+      Navigator.of(context).pop();
+    }
   }
 
   void _syncPlaybackController() {
@@ -64,6 +152,7 @@ class _PlayerPageState extends State<PlayerPage> {
     }
     _observedController?.removeListener(_handlePlaybackChanged);
     _observedController = current;
+    _observedWasCompleted = false;
     _observedController?.addListener(_handlePlaybackChanged);
     _handlePlaybackChanged();
   }
@@ -71,6 +160,16 @@ class _PlayerPageState extends State<PlayerPage> {
   void _handlePlaybackChanged() {
     final snapshot = _observedController?.snapshot;
     if (!mounted || snapshot == null) {
+      return;
+    }
+    final shouldAutoAdvance =
+        !_commentsOpen &&
+        snapshot.isCompleted &&
+        !_observedWasCompleted &&
+        widget.viewModel.currentIndex < widget.viewModel.items.length - 1;
+    _observedWasCompleted = snapshot.isCompleted;
+    if (shouldAutoAdvance) {
+      unawaited(_autoAdvanceToNext());
       return;
     }
     _syncSlowBufferingState(snapshot);
@@ -116,6 +215,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _hideControlsTimer?.cancel();
     _hideControlsTimer = Timer(const Duration(seconds: 3), () {
       if (mounted &&
+          !_commentsOpen &&
           widget.viewModel.currentSnapshot.isPlaying &&
           !widget.viewModel.currentSnapshot.isBuffering &&
           _dragPosition == null &&
@@ -125,12 +225,41 @@ class _PlayerPageState extends State<PlayerPage> {
     });
   }
 
+  Future<void> _presentComments(Future<void> Function() present) async {
+    if (_commentsOpen || _isExiting || _autoAdvanceInProgress || _isPageTransitionInProgress) {
+      return;
+    }
+    _commentsOpen = true;
+    _showControls();
+    try {
+      await widget.viewModel.suspendForOverlay();
+      if (mounted && !_isExiting) await present();
+    } on Object {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('暂时无法打开评论，请重试')));
+      }
+    } finally {
+      if (mounted && !_isExiting) await widget.viewModel.resumeAfterOverlay();
+      _commentsOpen = false;
+      if (mounted) _scheduleControlsHide();
+    }
+  }
+
   Future<void> _togglePlayback() async {
     _showControls();
     await widget.viewModel.togglePlayback();
     if (mounted) {
       _scheduleControlsHide();
     }
+  }
+
+  Future<void> _handleVideoTap() async {
+    if (!_controlsVisible) {
+      // 播放中控制层已淡出时，第一次点击只唤出信息，不改变播放状态。
+      _showControls();
+      return;
+    }
+    await _togglePlayback();
   }
 
   Future<void> _changePage(int index) async {
@@ -159,7 +288,33 @@ class _PlayerPageState extends State<PlayerPage> {
     );
   }
 
+  Future<void> _autoAdvanceToNext() async {
+    if (_autoAdvanceInProgress || !mounted || !_pageController.hasClients) {
+      return;
+    }
+    final nextIndex = widget.viewModel.currentIndex + 1;
+    if (nextIndex >= widget.viewModel.items.length) {
+      return;
+    }
+    _autoAdvanceInProgress = true;
+    try {
+      await _pageController.animateToPage(
+        nextIndex,
+        duration: const Duration(milliseconds: 320),
+        curve: Curves.easeOutCubic,
+      );
+    } finally {
+      _autoAdvanceInProgress = false;
+    }
+  }
+
   bool _handleScrollNotification(ScrollNotification notification) {
+    if (notification is ScrollStartNotification && !_isPageTransitionInProgress) {
+      // 原生 PlatformView 在 PageView 动画中可能跨页残留；手势开始即先移除视频层。
+      setState(() => _isPageTransitionInProgress = true);
+    } else if (notification is ScrollEndNotification && _isPageTransitionInProgress) {
+      setState(() => _isPageTransitionInProgress = false);
+    }
     if (notification is! OverscrollNotification) {
       return false;
     }
@@ -183,66 +338,138 @@ class _PlayerPageState extends State<PlayerPage> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: const Color(0xFF151B22),
-      body: ListenableBuilder(
-        listenable: widget.viewModel,
-        builder: (context, _) => LayoutBuilder(
-          builder: (context, constraints) {
-            final desktop = widget.desktopNavigationEnabled && constraints.maxWidth >= 1024;
-            final compact = constraints.maxHeight < 500;
-            final textExtra = (MediaQuery.textScalerOf(context).scale(14) - 14).clamp(0, 60);
-            return Stack(
-              fit: StackFit.expand,
-              children: [
-                AnimatedSwitcher(
-                  duration: MediaQuery.disableAnimationsOf(context)
-                      ? Duration.zero
-                      : const Duration(milliseconds: 420),
-                  child: SizedBox.expand(
-                    key: ValueKey(widget.viewModel.currentItem.id),
-                    child: ViewerBackdrop(
-                      image: NetworkImage(widget.viewModel.currentItem.coverUri.toString()),
-                    ),
+    final isFullscreen = _fullscreenController.isFullscreen;
+    return PopScope(
+      canPop: _allowPop && !isFullscreen,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) {
+          return;
+        }
+        if (_fullscreenController.isFullscreen) {
+          unawaited(_fullscreenController.exit());
+        } else {
+          unawaited(_exitPlayer());
+        }
+      },
+      child: Scaffold(
+        backgroundColor: isFullscreen ? Colors.black : AppColors.viewer,
+        body: ListenableBuilder(
+          listenable: widget.viewModel,
+          builder: (context, _) => LayoutBuilder(
+            builder: (context, constraints) {
+              final desktop = widget.desktopNavigationEnabled && constraints.maxWidth >= 1024;
+              final compact = constraints.maxHeight < 500;
+              final textExtra = (MediaQuery.textScalerOf(context).scale(14) - 14).clamp(0, 60);
+              return Stack(
+                fit: StackFit.expand,
+                children: [
+                  AnimatedSwitcher(
+                    duration: isFullscreen || kIsWeb || MediaQuery.disableAnimationsOf(context)
+                        ? Duration.zero
+                        : const Duration(milliseconds: 420),
+                    child: isFullscreen
+                        ? const ColoredBox(key: Key('全屏纯黑背景'), color: Colors.black)
+                        : SizedBox.expand(
+                            key: ValueKey(widget.viewModel.currentItem.id),
+                            child: ViewerBackdrop(
+                              image: NetworkImage(
+                                widget.viewModel.currentItem.coverUri.toString(),
+                                headers: widget.viewModel.currentItem.httpHeaders,
+                              ),
+                            ),
+                          ),
                   ),
-                ),
-                SafeArea(
-                  child: NotificationListener<ScrollNotification>(
-                    onNotification: _handleScrollNotification,
-                    child: PageView.builder(
-                      key: const Key('纵向视频列表'),
-                      controller: _pageController,
-                      scrollDirection: Axis.vertical,
-                      itemCount: widget.viewModel.items.length,
-                      allowImplicitScrolling: true,
-                      onPageChanged: _changePage,
-                      itemBuilder: (context, index) => _VideoPage(
-                        video: widget.viewModel.items[index],
-                        controller: widget.viewModel.controllerAt(index),
-                        errorMessage: index == widget.viewModel.currentIndex
-                            ? widget.viewModel.currentErrorMessage
-                            : widget.viewModel.controllerAt(index)?.snapshot.errorMessage,
-                        padding: EdgeInsets.fromLTRB(
-                          desktop ? 100 : 0,
-                          compact ? 64 : 80,
-                          desktop ? 100 : 0,
-                          (compact ? 112 : 144) + textExtra * 2,
-                        ),
-                        onTap: _togglePlayback,
-                        onRetry: index == widget.viewModel.currentIndex
-                            ? widget.viewModel.retryCurrent
-                            : null,
+                  SafeArea(
+                    top: !isFullscreen,
+                    right: !isFullscreen,
+                    bottom: !isFullscreen,
+                    left: !isFullscreen,
+                    child: NotificationListener<ScrollNotification>(
+                      onNotification: _handleScrollNotification,
+                      child: PageView.builder(
+                        key: const Key('纵向视频列表'),
+                        controller: _pageController,
+                        scrollDirection: Axis.vertical,
+                        itemCount: widget.viewModel.items.length,
+                        allowImplicitScrolling: false,
+                        onPageChanged: _changePage,
+                        itemBuilder: (context, index) {
+                          final isActivePage =
+                              index == widget.viewModel.currentIndex &&
+                              !_isPageTransitionInProgress &&
+                              !_isExiting;
+                          return _VideoPage(
+                            video: widget.viewModel.items[index],
+                            controller: isActivePage ? widget.viewModel.currentController : null,
+                            errorMessage: isActivePage
+                                ? widget.viewModel.currentErrorMessage
+                                : null,
+                            borderRadius: isFullscreen ? 0 : 4,
+                            padding: EdgeInsets.fromLTRB(
+                              isFullscreen
+                                  ? 0
+                                  : desktop
+                                  ? 100
+                                  : 0,
+                              isFullscreen
+                                  ? 0
+                                  : compact
+                                  ? 64
+                                  : 80,
+                              isFullscreen
+                                  ? 0
+                                  : desktop
+                                  ? 100
+                                  : 0,
+                              isFullscreen ? 0 : (compact ? 112 : 144) + textExtra * 2,
+                            ),
+                            onTap: _handleVideoTap,
+                            onRetry: index == widget.viewModel.currentIndex
+                                ? widget.viewModel.retryCurrent
+                                : null,
+                          );
+                        },
                       ),
                     ),
                   ),
-                ),
-                if (desktop) ..._buildDesktopNavigation(),
-                _buildTopControls(desktop),
-                _buildBottomControls(desktop, compact),
-                _buildCenterFeedback(),
-              ],
-            );
-          },
+                  if (desktop) ..._buildDesktopNavigation(),
+                  _buildTopControls(desktop),
+                  _buildBottomControls(desktop, compact),
+                  _buildCenterFeedback(),
+                  if (!_isExiting)
+                    Positioned(
+                      // 矮桌面窗口让出右侧居中的下一段按钮，避免两个点击区重叠。
+                      right: desktop ? 104 : 20,
+                      bottom: (compact ? 112.0 : 156.0) + textExtra * 2,
+                      child: SafeArea(
+                        top: false,
+                        left: false,
+                        child: MediaActions(
+                          key: ValueKey('视频收藏-${widget.viewModel.currentItem.id}'),
+                          stableBackdrop: true,
+                          presentComments: _presentComments,
+                          item: FavoriteItem(
+                            ref: FavoriteRef(
+                              category: widget.favoriteCategory,
+                              source: widget.favoriteSource,
+                              mediaId: widget.favoriteCategory == FavoriteCategory.cloudVideo
+                                  ? widget.viewModel.currentItem.id.replaceFirst(
+                                      RegExp(r'^cloud-'),
+                                      '',
+                                    )
+                                  : widget.viewModel.currentItem.id,
+                            ),
+                            title: widget.viewModel.currentItem.title,
+                            createdAt: DateTime.now(),
+                            // 播放器可能持有 CDN 专用请求头，列表封面由服务端重新解析。
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              );
+            },
+          ),
         ),
       ),
     );
@@ -290,53 +517,26 @@ class _PlayerPageState extends State<PlayerPage> {
     right: 0,
     child: ViewerChrome(
       visible: _controlsVisible,
+      animate: !kIsWeb,
       child: SafeArea(
         bottom: false,
         child: Padding(
           padding: EdgeInsets.fromLTRB(desktop ? 32 : 16, 12, desktop ? 32 : 20, 24),
-          child: Row(
-            children: [
-              ViewerButton(
-                key: const Key('返回首页按钮'),
-                label: '返回列表',
-                icon: Icons.arrow_back_rounded,
-                onPressed: () => Navigator.of(context).pop(),
-              ),
-              const SizedBox(width: 14),
-              Expanded(
-                child: Text(
-                  widget.title,
-                  key: const Key('视频来源标题'),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 16,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 12),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                decoration: BoxDecoration(
-                  color: Colors.white.withValues(alpha: 0.09),
-                  borderRadius: BorderRadius.circular(24),
-                  border: Border.all(color: Colors.white.withValues(alpha: 0.1)),
-                ),
-                child: Text(
-                  '${widget.viewModel.currentIndex + 1} / ${widget.viewModel.items.length}',
-                  key: const Key('视频序号'),
-                  semanticsLabel:
-                      '第 ${widget.viewModel.currentIndex + 1} 个，共 ${widget.viewModel.items.length} 个视频',
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-            ],
+          child: ViewerGlassTopBar(
+            key: ValueKey(_fullscreenController.isFullscreen ? '视频顶部玻璃-全屏' : '视频顶部玻璃-普通'),
+            keyPrefix: '视频',
+            title: widget.title,
+            backLabel: _fullscreenController.isFullscreen ? '退出全屏' : '返回列表',
+            backIcon: _fullscreenController.isFullscreen
+                ? Icons.fullscreen_exit_rounded
+                : Icons.arrow_back_rounded,
+            onBack: _handleBack,
+            backButtonKey: const Key('返回首页按钮'),
+            position: '${widget.viewModel.currentIndex + 1} / ${widget.viewModel.items.length}',
+            positionKey: const Key('视频序号'),
+            positionSemanticsLabel:
+                '第 ${widget.viewModel.currentIndex + 1} 个，共 ${widget.viewModel.items.length} 个视频',
+            stableBackdrop: _fullscreenController.isFullscreen,
           ),
         ),
       ),
@@ -352,6 +552,7 @@ class _PlayerPageState extends State<PlayerPage> {
       child: ViewerChrome(
         visible: _controlsVisible || widget.viewModel.isMutedForAutoPlay,
         bottom: true,
+        animate: !kIsWeb,
         child: SafeArea(
           top: false,
           child: Center(
@@ -495,16 +696,34 @@ class _PlayerPageState extends State<PlayerPage> {
                               ),
                             ),
                             _TimeLabel(_formatDuration(snapshot.duration)),
+                            IconButton(
+                              key: const Key('全屏播放按钮'),
+                              tooltip: _fullscreenController.isFullscreen ? '退出全屏' : '全屏播放',
+                              onPressed: _toggleFullscreen,
+                              icon: Icon(
+                                _fullscreenController.isFullscreen
+                                    ? Icons.fullscreen_exit_rounded
+                                    : Icons.fullscreen_rounded,
+                              ),
+                              color: Colors.white,
+                              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+                            ),
                           ],
                         ),
                         if (!compact) ...[
                           const SizedBox(height: 6),
                           Text(
                             widget.viewModel.items.length == 1
-                                ? '点击画面播放或暂停'
+                                ? snapshot.isPlaying
+                                      ? '点击画面暂停'
+                                      : '点击画面继续播放'
                                 : desktop
-                                ? '左右切换 · 点击画面暂停'
-                                : '上下滑动切换 · 点击画面暂停',
+                                ? snapshot.isPlaying
+                                      ? '左右切换 · 点击画面暂停'
+                                      : '左右切换 · 点击画面继续播放'
+                                : snapshot.isPlaying
+                                ? '上下滑动切换 · 点击画面暂停'
+                                : '上下滑动切换 · 点击画面继续播放',
                             style: TextStyle(
                               color: Colors.white.withValues(alpha: 0.42),
                               fontSize: 11,
@@ -536,47 +755,49 @@ class _PlayerPageState extends State<PlayerPage> {
       builder: (context, _) {
         final snapshot = controller.snapshot;
         if (widget.viewModel.currentErrorMessage != null) {
-          return const SizedBox.shrink();
+          return const KeyedSubtree(key: ValueKey('中央反馈-隐藏'), child: SizedBox.shrink());
+        }
+        // 结束态必须高于缓冲态。浏览器可能在 ended 前后留下最后一次 waiting，
+        // 即使收到组合状态，也只绘制重播入口，不能再创建缓冲反馈层。
+        if (snapshot.isCompleted) {
+          return Center(
+            child: KeyedSubtree(
+              key: const ValueKey('中央反馈-重播'),
+              child: _PlaybackFeedbackButton(isReplay: true, onTap: _togglePlayback),
+            ),
+          );
         }
         if (!snapshot.isInitialized || snapshot.isBuffering) {
           return Center(
-            child: _LoadingFeedback(
-              message: !snapshot.isInitialized
-                  ? '正在准备视频…'
-                  : _isBufferingSlow
-                  ? '网络有点慢，仍在努力加载'
-                  : '正在缓冲，请稍候',
-              onRetry: snapshot.isBuffering && _isBufferingSlow
-                  ? widget.viewModel.retryCurrent
-                  : null,
+            child: KeyedSubtree(
+              key: ValueKey(
+                !snapshot.isInitialized
+                    ? '中央反馈-准备'
+                    : _isBufferingSlow
+                    ? '中央反馈-慢缓冲'
+                    : '中央反馈-缓冲',
+              ),
+              child: _LoadingFeedback(
+                message: !snapshot.isInitialized
+                    ? '正在准备视频…'
+                    : _isBufferingSlow
+                    ? '网络有点慢，仍在努力加载'
+                    : '正在缓冲，请稍候',
+                onRetry: snapshot.isBuffering && _isBufferingSlow
+                    ? widget.viewModel.retryCurrent
+                    : null,
+              ),
             ),
           );
         }
         if (widget.viewModel.isAutoPlayPending ||
             (snapshot.isPlaying && !widget.viewModel.requiresUserPlay)) {
-          return const SizedBox.shrink();
+          return const KeyedSubtree(key: ValueKey('中央反馈-隐藏'), child: SizedBox.shrink());
         }
         return Center(
-          child: Semantics(
-            button: true,
-            label: snapshot.isCompleted ? '重新播放' : '播放视频',
-            child: Material(
-              color: Colors.black.withValues(alpha: 0.42),
-              shape: CircleBorder(side: BorderSide(color: Colors.white.withValues(alpha: 0.24))),
-              child: InkWell(
-                key: const Key('中央播放按钮'),
-                customBorder: const CircleBorder(),
-                onTap: _togglePlayback,
-                child: SizedBox.square(
-                  dimension: 72,
-                  child: Icon(
-                    snapshot.isCompleted ? Icons.replay_rounded : Icons.play_arrow_rounded,
-                    color: Colors.white,
-                    size: 36,
-                  ),
-                ),
-              ),
-            ),
+          child: KeyedSubtree(
+            key: const ValueKey('中央反馈-播放'),
+            child: _PlaybackFeedbackButton(isReplay: false, onTap: _togglePlayback),
           ),
         );
       },
@@ -600,6 +821,7 @@ class _VideoPage extends StatelessWidget {
     required this.video,
     required this.controller,
     required this.errorMessage,
+    required this.borderRadius,
     required this.padding,
     required this.onTap,
     required this.onRetry,
@@ -607,6 +829,7 @@ class _VideoPage extends StatelessWidget {
   final VideoItem video;
   final PlaybackController? controller;
   final String? errorMessage;
+  final double borderRadius;
   final EdgeInsets padding;
   final VoidCallback onTap;
   final Future<void> Function()? onRetry;
@@ -638,7 +861,7 @@ class _VideoPage extends StatelessWidget {
                         key: Key('视频画面-${video.id}'),
                         aspectRatio: snapshot.aspectRatio,
                         child: ClipRRect(
-                          borderRadius: BorderRadius.circular(4),
+                          borderRadius: BorderRadius.circular(borderRadius),
                           child: ColoredBox(color: Colors.black, child: controller!.buildVideo()),
                         ),
                       ),
@@ -652,6 +875,7 @@ class _VideoPage extends StatelessWidget {
 
   Widget _cover() => Image.network(
     video.coverUri.toString(),
+    headers: video.httpHeaders,
     fit: BoxFit.contain,
     errorBuilder: (_, _, _) => const SizedBox.expand(),
   );
@@ -712,6 +936,36 @@ class _LoadingFeedback extends StatelessWidget {
           ),
         ],
       ],
+    ),
+  );
+}
+
+class _PlaybackFeedbackButton extends StatelessWidget {
+  const _PlaybackFeedbackButton({required this.isReplay, required this.onTap});
+
+  final bool isReplay;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    button: true,
+    label: isReplay ? '重新播放' : '播放视频',
+    child: Material(
+      color: Colors.black.withValues(alpha: 0.42),
+      shape: CircleBorder(side: BorderSide(color: Colors.white.withValues(alpha: 0.24))),
+      child: InkWell(
+        key: const Key('中央播放按钮'),
+        customBorder: const CircleBorder(),
+        onTap: onTap,
+        child: SizedBox.square(
+          dimension: 72,
+          child: Icon(
+            isReplay ? Icons.replay_rounded : Icons.play_arrow_rounded,
+            color: Colors.white,
+            size: 36,
+          ),
+        ),
+      ),
     ),
   );
 }

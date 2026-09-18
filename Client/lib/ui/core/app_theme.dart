@@ -16,6 +16,7 @@ abstract final class AppColors {
   static const ink = Color(0xFF24364B);
   static const mutedInk = Color(0xFF657488);
   static const player = Color(0xFF10263A);
+  static const viewer = Color(0xFF151B22);
 }
 
 abstract final class AppTheme {

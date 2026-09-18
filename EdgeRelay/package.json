@@ -1,0 +1,8 @@
+{
+  "name": "bobo-learning-edge-relay",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test worker.test.mjs"
+  }
+}

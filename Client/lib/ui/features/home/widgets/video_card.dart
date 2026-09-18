@@ -39,6 +39,7 @@ class VideoCard extends StatelessWidget {
                       tag: '封面-${video.id}',
                       child: Image.network(
                         video.coverUri.toString(),
+                        headers: video.httpHeaders,
                         fit: BoxFit.cover,
                         loadingBuilder: (context, child, progress) {
                           if (progress == null) {

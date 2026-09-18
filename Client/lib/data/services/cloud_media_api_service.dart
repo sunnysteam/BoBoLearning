@@ -57,6 +57,37 @@ class CloudMediaApiService {
     }
   }
 
+  Future<({String url, String cookie, int? playableSizeBytes})> fetchAndroidDirectLease(
+    Uri leaseUri,
+  ) async {
+    try {
+      final response = await client.get(leaseUri).timeout(const Duration(seconds: 15));
+      if (response.statusCode != 200) {
+        throw CloudMediaApiException(_extractErrorMessage(response));
+      }
+      final Object? decoded = jsonDecode(utf8.decode(response.bodyBytes));
+      if (decoded is! Map<String, dynamic>) {
+        throw const CloudMediaApiException('客户端直连地址格式不正确');
+      }
+      final url = decoded['url'];
+      final cookie = decoded['cookie'];
+      final playableSizeBytes = decoded['playableSizeBytes'];
+      if (url is! String || url.trim().isEmpty || cookie is! String || cookie.trim().isEmpty) {
+        throw const CloudMediaApiException('客户端直连地址缺少必要字段');
+      }
+      if (playableSizeBytes != null && (playableSizeBytes is! int || playableSizeBytes <= 0)) {
+        throw const CloudMediaApiException('客户端直连地址的可播放长度无效');
+      }
+      return (url: url, cookie: cookie, playableSizeBytes: playableSizeBytes as int?);
+    } on TimeoutException {
+      throw const CloudMediaApiException('获取客户端直连地址超时');
+    } on http.ClientException {
+      throw const CloudMediaApiException('暂时无法获取客户端直连地址');
+    } on FormatException catch (error) {
+      throw CloudMediaApiException('客户端直连地址解析失败：${error.message}');
+    }
+  }
+
   String _extractErrorMessage(http.Response response) {
     try {
       final Object? decoded = jsonDecode(utf8.decode(response.bodyBytes));

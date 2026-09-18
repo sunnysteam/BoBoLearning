@@ -27,6 +27,68 @@ void main() {
     expect(find.byKey(const Key('菠萝首页分类图标-菠萝早教')), findsOneWidget);
     expect(find.byKey(const Key('菠萝首页分类图标-菠萝视频')), findsOneWidget);
     expect(find.byKey(const Key('菠萝首页分类图标-菠萝相册')), findsOneWidget);
+    expect(find.byKey(const Key('菠萝首页Android下载入口')), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Web 首页显示 Android 下载入口且点击打开下载页', (tester) async {
+    await _setViewSize(tester, const Size(390, 844));
+    var opened = false;
+    await tester.pumpWidget(
+      _buildTestApp(
+        showAndroidDownload: true,
+        onOpenAndroidDownload: () {
+          opened = true;
+        },
+      ),
+    );
+
+    final downloadEntry = find.byKey(const Key('菠萝首页Android下载入口'));
+    expect(downloadEntry, findsOneWidget);
+    expect(find.text('下载 Android 版'), findsOneWidget);
+    expect(tester.getSize(downloadEntry).height, greaterThanOrEqualTo(48));
+
+    await tester.tap(downloadEntry);
+    await tester.pump();
+
+    expect(opened, isTrue);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('中等宽度 Web 首页下载入口与账号菜单不发生溢出', (tester) async {
+    await _setViewSize(tester, const Size(720, 900));
+    await tester.pumpWidget(
+      _buildTestApp(
+        username: 'yxb',
+        onLogout: () async {},
+        showAndroidDownload: true,
+        onOpenAndroidDownload: () {},
+      ),
+    );
+
+    expect(find.byKey(const Key('菠萝首页Android下载入口')), findsOneWidget);
+    expect(find.byKey(const Key('用户中心入口')), findsOneWidget);
+    expect(find.text('三个小世界，等你来发现'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('320 宽度与大字体下 Web 下载入口保持完整可用', (tester) async {
+    await _setViewSize(tester, const Size(320, 568));
+    tester.platformDispatcher.textScaleFactorTestValue = 1.8;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await tester.pumpWidget(
+      _buildTestApp(
+        username: 'yxb',
+        onLogout: () async {},
+        showAndroidDownload: true,
+        onOpenAndroidDownload: () {},
+      ),
+    );
+
+    final downloadEntry = find.byKey(const Key('菠萝首页Android下载入口'));
+    expect(downloadEntry, findsOneWidget);
+    expect(find.text('下载 Android 版'), findsOneWidget);
+    expect(tester.getSize(downloadEntry).height, greaterThanOrEqualTo(48));
     expect(tester.takeException(), isNull);
   });
 
@@ -92,7 +154,10 @@ void main() {
 
   testWidgets('桌面宽屏三个分类保持同一行并等宽', (tester) async {
     await _setViewSize(tester, const Size(1912, 914));
-    await tester.pumpWidget(_buildTestApp());
+    await tester.pumpWidget(_buildTestApp(showAndroidDownload: true, onOpenAndroidDownload: () {}));
+
+    expect(find.byKey(const Key('菠萝首页Android下载入口')), findsOneWidget);
+    expect(find.text('三个小世界，等你来发现'), findsOneWidget);
 
     final earlyRect = tester.getRect(find.byKey(const Key('菠萝首页分类-菠萝早教')));
     final videoRect = tester.getRect(find.byKey(const Key('菠萝首页分类-菠萝视频')));
@@ -104,6 +169,33 @@ void main() {
     expect(albumRect.width, closeTo(earlyRect.width, 0.1));
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('账号入口进入独立用户中心并可返回首页', (tester) async {
+    await _setViewSize(tester, const Size(390, 844));
+    var loggedOut = false;
+    await tester.pumpWidget(
+      _buildTestApp(
+        username: 'yxb',
+        onLogout: () async {
+          loggedOut = true;
+        },
+      ),
+    );
+
+    await tester.tap(find.byKey(const Key('用户中心入口')));
+    await tester.pumpAndSettle();
+    expect(find.text('用户中心'), findsOneWidget);
+    expect(find.text('yxb'), findsOneWidget);
+    expect(find.text('退出登录'), findsOneWidget);
+
+    await tester.tap(find.text('退出登录'));
+    await tester.pumpAndSettle();
+    expect(loggedOut, isTrue);
+    await tester.tap(find.byTooltip('Back'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('菠萝首页滚动区域')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 }
 
 Future<void> _setViewSize(WidgetTester tester, Size size) async {
@@ -113,7 +205,12 @@ Future<void> _setViewSize(WidgetTester tester, Size size) async {
   addTearDown(tester.view.resetDevicePixelRatio);
 }
 
-Widget _buildTestApp() {
+Widget _buildTestApp({
+  String? username,
+  Future<void> Function()? onLogout,
+  bool showAndroidDownload = false,
+  VoidCallback? onOpenAndroidDownload,
+}) {
   return MaterialApp(
     theme: AppTheme.light,
     home: PortalPage(
@@ -124,6 +221,19 @@ Widget _buildTestApp() {
       ),
       videoPageBuilder: (_) => const _StubSectionPage(title: '菠萝视频', content: '百度网盘视频内容'),
       albumPageBuilder: (_) => const _StubSectionPage(title: '菠萝相册', content: '百度网盘相册内容'),
+      userCenterPageBuilder: username == null
+          ? null
+          : (_) => Scaffold(
+              appBar: AppBar(title: const Text('用户中心')),
+              body: Column(
+                children: [
+                  Text(username),
+                  TextButton(onPressed: onLogout, child: const Text('退出登录')),
+                ],
+              ),
+            ),
+      showAndroidDownload: showAndroidDownload,
+      onOpenAndroidDownload: onOpenAndroidDownload,
     ),
   );
 }

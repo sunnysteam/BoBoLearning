@@ -1,13 +1,21 @@
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 /// 相册和视频详情共用的轻量控制层，隐藏时不截获画面手势。
 class ViewerChrome extends StatelessWidget {
-  const ViewerChrome({required this.visible, required this.child, this.bottom = false, super.key});
+  const ViewerChrome({
+    required this.visible,
+    required this.child,
+    this.bottom = false,
+    this.animate = true,
+    super.key,
+  });
 
   final bool visible;
   final bool bottom;
+  final bool animate;
   final Widget child;
 
   @override
@@ -15,7 +23,7 @@ class ViewerChrome extends StatelessWidget {
     ignoring: !visible,
     child: AnimatedOpacity(
       opacity: visible ? 1 : 0,
-      duration: MediaQuery.disableAnimationsOf(context)
+      duration: !animate || MediaQuery.disableAnimationsOf(context)
           ? Duration.zero
           : const Duration(milliseconds: 200),
       child: DecoratedBox(
@@ -61,6 +69,137 @@ class ViewerButton extends StatelessWidget {
       shape: const CircleBorder(),
     ),
   );
+}
+
+/// 视频与照片详情页共用的三段式液态玻璃顶栏。
+///
+/// 返回、标题与序号各自形成独立玻璃组件；中间标题弹性收缩并省略，
+/// 避免小屏布局挤掉两侧控件，同时保持至少 48dp 的可点击区域。
+class ViewerGlassTopBar extends StatelessWidget {
+  const ViewerGlassTopBar({
+    required this.title,
+    required this.backLabel,
+    required this.backIcon,
+    required this.onBack,
+    required this.position,
+    required this.positionSemanticsLabel,
+    required this.keyPrefix,
+    required this.backButtonKey,
+    required this.positionKey,
+    this.stableBackdrop = false,
+    super.key,
+  });
+
+  final String title;
+  final String backLabel;
+  final IconData backIcon;
+  final VoidCallback onBack;
+  final String position;
+  final String positionSemanticsLabel;
+  final String keyPrefix;
+  final Key backButtonKey;
+  final Key positionKey;
+  final bool stableBackdrop;
+
+  @override
+  Widget build(BuildContext context) {
+    // 全屏视频背后是持续刷新的原生纹理。标准质量路径仍保留玻璃色、
+    // 高光和描边，但不捕获整层动态纹理，可避免部分 Android GPU
+    // 在全屏尺寸切换后出现旧纹理重影或整块白色回退画面。
+    final quality = stableBackdrop ? GlassQuality.standard : GlassQuality.premium;
+    final settings = LiquidGlassSettings(
+      glassColor: Colors.white.withValues(alpha: 0.08),
+      blur: 5,
+      thickness: 30,
+      chromaticAberration: 0.012,
+      lightIntensity: 0.9,
+      ambientStrength: 0.16,
+      ambientRim: 0.32,
+      fresnelStrength: 1.2,
+      refractiveIndex: 1.31,
+      saturation: 1.18,
+      glowIntensity: 0.9,
+      specularSharpness: GlassSpecularSharpness.sharp,
+      standardOpacityMultiplier: 0.62,
+      shadowElevation: 2,
+    );
+    return GlassIsolationScope(
+      isolated: true,
+      defaultQuality: quality,
+      child: AdaptiveLiquidGlassLayer(
+        key: Key('$keyPrefix顶部液态玻璃组'),
+        settings: settings,
+        quality: quality,
+        blendAmount: 0,
+        clipExpansion: const EdgeInsets.all(8),
+        child: Row(
+          children: [
+            GlassContainer(
+              key: Key('$keyPrefix返回玻璃按钮'),
+              width: 56,
+              height: 56,
+              shape: const LiquidOval(),
+              clipBehavior: Clip.antiAlias,
+              child: IconButton(
+                key: backButtonKey,
+                tooltip: backLabel,
+                onPressed: onBack,
+                style: IconButton.styleFrom(
+                  minimumSize: const Size.square(56),
+                  foregroundColor: Colors.white,
+                  overlayColor: Colors.white.withValues(alpha: 0.12),
+                ),
+                icon: Icon(backIcon, size: 24),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: GlassContainer(
+                key: Key('$keyPrefix标题玻璃容器'),
+                height: 56,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                shape: const LiquidRoundedSuperellipse(borderRadius: 23),
+                clipBehavior: Clip.antiAlias,
+                alignment: Alignment.center,
+                child: Text(
+                  title,
+                  key: Key('$keyPrefix来源标题'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            GlassContainer(
+              key: Key('$keyPrefix序号玻璃容器'),
+              height: 56,
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              shape: const LiquidRoundedSuperellipse(borderRadius: 22),
+              clipBehavior: Clip.antiAlias,
+              alignment: Alignment.center,
+              child: Text(
+                position,
+                key: positionKey,
+                semanticsLabel: positionSemanticsLabel,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w700,
+                  fontFeatures: [ui.FontFeature.tabularFigures()],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 /// 仅对静态封面模糊，独立重绘边界避免跟随视频帧刷新。

@@ -3,13 +3,64 @@ import 'dart:async';
 import 'package:bobo_learning/domain/models/video_item.dart';
 import 'package:bobo_learning/ui/core/app_theme.dart';
 import 'package:bobo_learning/ui/core/immersive_viewer.dart';
+import 'package:bobo_learning/ui/features/player/services/fullscreen_contract.dart';
 import 'package:bobo_learning/ui/features/player/services/playback_controller.dart';
 import 'package:bobo_learning/ui/features/player/view_models/player_view_model.dart';
 import 'package:bobo_learning/ui/features/player/views/player_page.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 void main() {
+  for (final useSystemBack in [false, true]) {
+    testWidgets('${useSystemBack ? '系统返回' : '页面返回按钮'}会先撤下画面并等待原生控制器释放', (tester) async {
+      final releaseGate = Completer<void>();
+      final controller = _ControllablePlaybackController(releaseGate: releaseGate);
+      final viewModel = PlayerViewModel(
+        items: [_video('1', '视频')],
+        initialIndex: 0,
+        controllerFactory: _FixedPlaybackControllerFactory(controller),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.light,
+          home: Builder(
+            builder: (context) => Scaffold(
+              body: TextButton(
+                key: const Key('列表页入口'),
+                onPressed: () => Navigator.of(context).push<void>(
+                  MaterialPageRoute<void>(builder: (_) => PlayerPage(viewModel: viewModel)),
+                ),
+                child: const Text('进入播放'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.byKey(const Key('列表页入口')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('视频画面-1')), findsOneWidget);
+
+      if (useSystemBack) {
+        await tester.binding.handlePopRoute();
+      } else {
+        await tester.tap(find.byKey(const Key('返回首页按钮')));
+      }
+      await tester.pump();
+      await tester.pump();
+
+      expect(controller.releaseStarted, isTrue);
+      expect(find.byKey(const Key('视频画面-1')), findsNothing);
+      expect(find.byType(PlayerPage), findsOneWidget);
+
+      releaseGate.complete();
+      await tester.pump();
+      await tester.pumpAndSettle();
+      expect(find.byType(PlayerPage), findsNothing);
+      expect(find.byKey(const Key('列表页入口')), findsOneWidget);
+    });
+  }
+
   testWidgets('桌面视频采用相册同款工具栏与限宽进度，文件名置于画面下方', (tester) async {
     tester.view.physicalSize = const Size(1912, 914);
     tester.view.devicePixelRatio = 1;
@@ -31,7 +82,12 @@ void main() {
     expect(find.text('菠萝视频'), findsOneWidget);
     expect(find.byType(ViewerBackdrop), findsOneWidget);
     expect(find.byType(ViewerChrome), findsNWidgets(2));
-    expect(tester.widget<Scaffold>(find.byType(Scaffold)).backgroundColor, const Color(0xFF151B22));
+    expect(find.byKey(const Key('视频顶部液态玻璃组')), findsOneWidget);
+    expect(find.byKey(const Key('视频返回玻璃按钮')), findsOneWidget);
+    expect(find.byKey(const Key('视频标题玻璃容器')), findsOneWidget);
+    expect(find.byKey(const Key('视频序号玻璃容器')), findsOneWidget);
+    expect(find.byType(GlassContainer), findsNWidgets(3));
+    expect(tester.widget<Scaffold>(find.byType(Scaffold)).backgroundColor, AppColors.viewer);
     final picture = tester.getRect(find.byKey(const Key('视频画面-1')));
     final title = tester.getRect(find.byKey(const Key('视频文件名')));
     final progress = tester.getRect(find.byKey(const Key('视频进度条')));
@@ -69,6 +125,47 @@ void main() {
     expect(controller.snapshot.position.inSeconds, closeTo(30, 3));
     expect(controller.snapshot.isPlaying, isTrue);
     expect(viewModel.currentIndex, 0);
+  });
+
+  testWidgets('播放时首次点击只唤出控制层，再次点击才暂停且暂停时常驻', (tester) async {
+    final controller = _ControllablePlaybackController();
+    final viewModel = PlayerViewModel(
+      items: [_video('1', '视频')],
+      initialIndex: 0,
+      controllerFactory: _FixedPlaybackControllerFactory(controller),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.light,
+        home: PlayerPage(viewModel: viewModel),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pump(const Duration(milliseconds: 250));
+
+    expect(_topControlsOpacity(tester), 0);
+    expect(controller.snapshot.isPlaying, isTrue);
+    final picture = tester.getRect(find.byKey(const Key('视频画面-1')));
+
+    await tester.tapAt(picture.center);
+    await tester.pump();
+
+    expect(_topControlsOpacity(tester), 1);
+    expect(controller.snapshot.isPlaying, isTrue);
+
+    await tester.tapAt(picture.center);
+    await tester.pumpAndSettle();
+
+    expect(controller.snapshot.isPlaying, isFalse);
+    expect(_topControlsOpacity(tester), 1);
+    expect(find.text('点击画面继续播放'), findsOneWidget);
+
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pump(const Duration(milliseconds: 250));
+
+    expect(controller.snapshot.isPlaying, isFalse);
+    expect(_topControlsOpacity(tester), 1);
   });
 
   for (final size in [const Size(320, 568), const Size(390, 844), const Size(844, 390)]) {
@@ -190,6 +287,140 @@ void main() {
 
     expect(_topControlsOpacity(tester), 1);
     expect(find.byKey(const Key('中央播放按钮')), findsOneWidget);
+  });
+
+  testWidgets('结束与缓冲事件同时到达时只显示重播入口', (tester) async {
+    final controller = _ControllablePlaybackController();
+    final viewModel = PlayerViewModel(
+      items: [_video('1', '认识花朵')],
+      initialIndex: 0,
+      controllerFactory: _FixedPlaybackControllerFactory(controller),
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.light,
+        home: PlayerPage(viewModel: viewModel),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    controller.setBuffering(true);
+    controller.complete();
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('中央反馈-重播')), findsOneWidget);
+    expect(find.byKey(const Key('中央播放按钮')), findsOneWidget);
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+    expect(find.text('正在缓冲，请稍候'), findsNothing);
+  });
+
+  testWidgets('播放完成会自动播放下一条，最后一条结束后停留且不循环', (tester) async {
+    final factory = _SequencePlaybackControllerFactory();
+    final viewModel = PlayerViewModel(
+      items: [_video('1', '认识花朵'), _video('2', '观察自然')],
+      initialIndex: 0,
+      controllerFactory: factory,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.light,
+        home: PlayerPage(viewModel: viewModel),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    factory.controllers[0].complete();
+    await tester.pumpAndSettle();
+
+    expect(viewModel.currentIndex, 1);
+    expect(factory.controllers[0].snapshot.isPlaying, isFalse);
+    expect(factory.controllers[1].snapshot.isPlaying, isTrue);
+    expect(find.text('观察自然'), findsOneWidget);
+
+    factory.controllers[1].complete();
+    await tester.pumpAndSettle();
+
+    expect(viewModel.currentIndex, 1);
+    expect(find.byKey(const Key('中央播放按钮')), findsOneWidget);
+  });
+
+  testWidgets('全屏按钮进入沉浸布局，外部退出后恢复普通布局', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final playbackController = _ControllablePlaybackController(videoSize: const Size(1080, 1920));
+    final fullscreenController = _FakeFullscreenController();
+    addTearDown(fullscreenController.dispose);
+    final viewModel = PlayerViewModel(
+      items: [_video('1', '认识花朵')],
+      initialIndex: 0,
+      controllerFactory: _FixedPlaybackControllerFactory(playbackController),
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.light,
+        home: PlayerPage(viewModel: viewModel, fullscreenController: fullscreenController),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final normalHeight = tester.getSize(find.byKey(const Key('视频画面-1'))).height;
+
+    await tester.tap(find.byKey(const Key('全屏播放按钮')));
+    await tester.pumpAndSettle();
+
+    expect(fullscreenController.isFullscreen, isTrue);
+    expect(tester.widget<IconButton>(find.byKey(const Key('全屏播放按钮'))).tooltip, '退出全屏');
+    expect(tester.getSize(find.byKey(const Key('视频画面-1'))).height, greaterThan(normalHeight));
+    expect(tester.widget<Scaffold>(find.byType(Scaffold)).backgroundColor, Colors.black);
+    expect(find.byKey(const Key('全屏纯黑背景')), findsOneWidget);
+    expect(find.byType(ViewerBackdrop), findsNothing);
+    expect(find.byKey(const ValueKey('视频顶部玻璃-全屏')), findsOneWidget);
+    expect(
+      tester.getSize(find.byKey(const Key('视频序号玻璃容器'))).height,
+      tester.getSize(find.byKey(const Key('视频标题玻璃容器'))).height,
+    );
+    expect(tester.widget<ViewerGlassTopBar>(find.byType(ViewerGlassTopBar)).stableBackdrop, isTrue);
+    expect(
+      tester.widget<AdaptiveLiquidGlassLayer>(find.byKey(const Key('视频顶部液态玻璃组'))).quality,
+      GlassQuality.standard,
+    );
+    expect(
+      tester
+          .widget<AdaptiveLiquidGlassLayer>(find.byKey(const Key('视频顶部液态玻璃组')))
+          .platformViewBackdrop,
+      isFalse,
+    );
+    expect(
+      tester
+          .widget<ClipRRect>(
+            find
+                .descendant(of: find.byKey(const Key('视频画面-1')), matching: find.byType(ClipRRect))
+                .first,
+          )
+          .borderRadius,
+      BorderRadius.zero,
+    );
+
+    await fullscreenController.exit();
+    await tester.pumpAndSettle();
+
+    expect(tester.widget<IconButton>(find.byKey(const Key('全屏播放按钮'))).tooltip, '全屏播放');
+    expect(tester.getSize(find.byKey(const Key('视频画面-1'))).height, normalHeight);
+    expect(tester.widget<Scaffold>(find.byType(Scaffold)).backgroundColor, AppColors.viewer);
+    expect(find.byType(ViewerBackdrop), findsOneWidget);
+    expect(find.byKey(const ValueKey('视频顶部玻璃-普通')), findsOneWidget);
+    expect(
+      tester.widget<ViewerGlassTopBar>(find.byType(ViewerGlassTopBar)).stableBackdrop,
+      isFalse,
+    );
+    expect(
+      tester.widget<AdaptiveLiquidGlassLayer>(find.byKey(const Key('视频顶部液态玻璃组'))).quality,
+      GlassQuality.premium,
+    );
   });
 
   testWidgets('向上滑动会按顺序切换并播放下一个视频', (tester) async {
@@ -435,14 +666,17 @@ class _ControllablePlaybackController extends PlaybackController {
   _ControllablePlaybackController({
     this.playGate,
     this.pauseGate,
+    this.releaseGate,
     this.videoSize = const Size(1920, 1080),
   });
 
   final Completer<void>? playGate;
   final Completer<void>? pauseGate;
+  final Completer<void>? releaseGate;
   final Size videoSize;
   PlaybackSnapshot _snapshot = const PlaybackSnapshot.loading();
   final List<double> volumeChanges = [];
+  bool releaseStarted = false;
 
   @override
   PlaybackSnapshot get snapshot => _snapshot;
@@ -513,6 +747,13 @@ class _ControllablePlaybackController extends PlaybackController {
     notifyListeners();
   }
 
+  @override
+  Future<void> release() async {
+    releaseStarted = true;
+    await releaseGate?.future;
+    await super.release();
+  }
+
   PlaybackSnapshot _copySnapshot({
     bool? isPlaying,
     bool? isBuffering,
@@ -529,5 +770,24 @@ class _ControllablePlaybackController extends PlaybackController {
       size: _snapshot.size,
       errorMessage: _snapshot.errorMessage,
     );
+  }
+}
+
+class _FakeFullscreenController extends FullscreenController {
+  bool _isFullscreen = false;
+
+  @override
+  bool get isFullscreen => _isFullscreen;
+
+  @override
+  Future<void> enter() async {
+    _isFullscreen = true;
+    notifyListeners();
+  }
+
+  @override
+  Future<void> exit() async {
+    _isFullscreen = false;
+    notifyListeners();
   }
 }

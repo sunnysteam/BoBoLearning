@@ -1,5 +1,6 @@
 import 'package:bobo_learning/ui/core/app_theme.dart';
 import 'package:bobo_learning/ui/core/playful_backdrop.dart';
+import 'package:bobo_learning/ui/core/split_glass_header.dart';
 import 'package:bobo_learning/ui/features/home/view_models/home_view_model.dart';
 import 'package:bobo_learning/ui/features/home/views/folder_page.dart';
 import 'package:bobo_learning/ui/features/home/widgets/video_card.dart';
@@ -113,54 +114,86 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     return Scaffold(
       body: PlayfulBackdrop(
-        child: SafeArea(
-          bottom: false,
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              final compact = constraints.maxWidth < 600;
-              final sidePadding = constraints.maxWidth > 1220
-                  ? (constraints.maxWidth - 1180) / 2
-                  : constraints.maxWidth >= 700
-                  ? 32.0
-                  : 16.0;
-              return ListenableBuilder(
-                listenable: widget.viewModel,
-                builder: (context, _) {
-                  return RefreshIndicator(
-                    color: AppColors.teal,
-                    backgroundColor: AppColors.paper,
-                    onRefresh: widget.viewModel.refresh,
-                    child: CustomScrollView(
-                      key: const Key('首页滚动区域'),
-                      physics: const AlwaysScrollableScrollPhysics(parent: BouncingScrollPhysics()),
-                      slivers: [
-                        SliverPadding(
-                          padding: EdgeInsets.fromLTRB(
-                            sidePadding,
-                            compact ? 20 : 24,
-                            sidePadding,
-                            compact ? 18 : 22,
+        child: Stack(
+          children: [
+            if (widget.showBackButton)
+              const GlassHeaderLightField(key: Key('菠萝早教玻璃光场'), accent: AppColors.teal),
+            SafeArea(
+              bottom: false,
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final compact = constraints.maxWidth < 600;
+                  final sidePadding = constraints.maxWidth > 1220
+                      ? (constraints.maxWidth - 1180) / 2
+                      : constraints.maxWidth >= 700
+                      ? 32.0
+                      : 16.0;
+                  return ListenableBuilder(
+                    listenable: widget.viewModel,
+                    builder: (context, _) {
+                      final videoCount = widget.viewModel.items.length;
+                      final countLabel = videoCount == 0 ? '等待新故事' : '$videoCount 个快乐视频';
+                      final scrollView = RefreshIndicator(
+                        color: AppColors.teal,
+                        backgroundColor: AppColors.paper,
+                        onRefresh: widget.viewModel.refresh,
+                        child: CustomScrollView(
+                          key: const Key('首页滚动区域'),
+                          physics: const AlwaysScrollableScrollPhysics(
+                            parent: BouncingScrollPhysics(),
                           ),
-                          sliver: SliverToBoxAdapter(
-                            child: _HomeHeader(
-                              videoCount: widget.viewModel.items.length,
-                              isRefreshing: widget.viewModel.isRefreshing,
-                              onRefresh: () => widget.viewModel.refresh(silent: true),
-                              onBack: widget.showBackButton
-                                  ? () => Navigator.of(context).maybePop()
-                                  : null,
-                            ),
-                          ),
+                          slivers: [
+                            if (widget.showBackButton)
+                              SliverPersistentHeader(
+                                pinned: true,
+                                delegate: PinnedGlassHeaderDelegate(
+                                  child: Padding(
+                                    padding: EdgeInsets.fromLTRB(sidePadding, 8, sidePadding, 14),
+                                    child: SplitGlassHeader(
+                                      key: const Key('菠萝早教常驻标题栏'),
+                                      title: '菠萝早教',
+                                      subtitle: countLabel,
+                                      accent: AppColors.teal,
+                                      isRefreshing: widget.viewModel.isRefreshing,
+                                      onBack: () => Navigator.of(context).maybePop(),
+                                      onRefresh: () => widget.viewModel.refresh(silent: true),
+                                      backButtonKey: const Key('菠萝早教返回首页按钮'),
+                                      titleKey: const Key('菠萝早教子页面标题'),
+                                      subtitleKey: const Key('首页视频总数'),
+                                      refreshButtonKey: const Key('首页刷新按钮'),
+                                    ),
+                                  ),
+                                ),
+                              )
+                            else
+                              SliverPadding(
+                                padding: EdgeInsets.fromLTRB(
+                                  sidePadding,
+                                  compact ? 20 : 24,
+                                  sidePadding,
+                                  compact ? 18 : 22,
+                                ),
+                                sliver: SliverToBoxAdapter(
+                                  child: _HomeHeader(
+                                    videoCount: videoCount,
+                                    isRefreshing: widget.viewModel.isRefreshing,
+                                    onRefresh: () => widget.viewModel.refresh(silent: true),
+                                    onBack: null,
+                                  ),
+                                ),
+                              ),
+                            ..._buildContent(sidePadding),
+                            const SliverToBoxAdapter(child: SizedBox(height: 32)),
+                          ],
                         ),
-                        ..._buildContent(sidePadding),
-                        const SliverToBoxAdapter(child: SizedBox(height: 32)),
-                      ],
-                    ),
+                      );
+                      return scrollView;
+                    },
                   );
                 },
-              );
-            },
-          ),
+              ),
+            ),
+          ],
         ),
       ),
     );
