@@ -444,24 +444,28 @@ class _PlayerPageState extends State<PlayerPage> {
                       child: SafeArea(
                         top: false,
                         left: false,
-                        child: MediaActions(
-                          key: ValueKey('视频收藏-${widget.viewModel.currentItem.id}'),
-                          stableBackdrop: true,
-                          presentComments: _presentComments,
-                          item: FavoriteItem(
-                            ref: FavoriteRef(
-                              category: widget.favoriteCategory,
-                              source: widget.favoriteSource,
-                              mediaId: widget.favoriteCategory == FavoriteCategory.cloudVideo
-                                  ? widget.viewModel.currentItem.id.replaceFirst(
-                                      RegExp(r'^cloud-'),
-                                      '',
-                                    )
-                                  : widget.viewModel.currentItem.id,
+                        child: ViewerControlVisibility(
+                          visible: _controlsVisible,
+                          animate: !kIsWeb,
+                          child: MediaActions(
+                            key: ValueKey('视频收藏-${widget.viewModel.currentItem.id}'),
+                            stableBackdrop: true,
+                            presentComments: _presentComments,
+                            item: FavoriteItem(
+                              ref: FavoriteRef(
+                                category: widget.favoriteCategory,
+                                source: widget.favoriteSource,
+                                mediaId: widget.favoriteCategory == FavoriteCategory.cloudVideo
+                                    ? widget.viewModel.currentItem.id.replaceFirst(
+                                        RegExp(r'^cloud-'),
+                                        '',
+                                      )
+                                    : widget.viewModel.currentItem.id,
+                              ),
+                              title: widget.viewModel.currentItem.title,
+                              createdAt: DateTime.now(),
+                              // 播放器可能持有 CDN 专用请求头，列表封面由服务端重新解析。
                             ),
-                            title: widget.viewModel.currentItem.title,
-                            createdAt: DateTime.now(),
-                            // 播放器可能持有 CDN 专用请求头，列表封面由服务端重新解析。
                           ),
                         ),
                       ),
@@ -536,7 +540,7 @@ class _PlayerPageState extends State<PlayerPage> {
             positionKey: const Key('视频序号'),
             positionSemanticsLabel:
                 '第 ${widget.viewModel.currentIndex + 1} 个，共 ${widget.viewModel.items.length} 个视频',
-            stableBackdrop: _fullscreenController.isFullscreen,
+            stableBackdrop: true,
           ),
         ),
       ),

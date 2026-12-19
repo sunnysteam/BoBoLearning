@@ -8,6 +8,8 @@ class CloudMediaApiModel {
     required this.kind,
     required this.sizeBytes,
     required this.modifiedAt,
+    required this.favoriteCount,
+    required this.commentCount,
     required this.thumbnailUrl,
     required this.contentUrl,
     required this.directContentUrl,
@@ -31,6 +33,8 @@ class CloudMediaApiModel {
       kind: kind,
       sizeBytes: _requiredInt(json, 'sizeBytes'),
       modifiedAt: _requiredInt(json, 'modifiedAt'),
+      favoriteCount: _optionalNonNegativeInt(json, 'favoriteCount'),
+      commentCount: _optionalNonNegativeInt(json, 'commentCount'),
       thumbnailUrl: _requiredString(json, 'thumbnailUrl'),
       contentUrl: contentUrl,
       directContentUrl: _optionalString(json, 'directContentUrl') ?? contentUrl,
@@ -45,6 +49,8 @@ class CloudMediaApiModel {
   final CloudMediaKind kind;
   final int sizeBytes;
   final int modifiedAt;
+  final int favoriteCount;
+  final int commentCount;
   final String thumbnailUrl;
   final String contentUrl;
   final String directContentUrl;
@@ -63,6 +69,16 @@ class CloudMediaApiModel {
     final value = json[key];
     if (value is! int || value < 0) {
       throw FormatException('云端媒体数据缺少有效字段：$key');
+    }
+    return value;
+  }
+
+  /// 兼容客户端先于服务端发布的短暂窗口；旧服务端缺省计数按 0 展示。
+  static int _optionalNonNegativeInt(Map<String, Object?> json, String key) {
+    final value = json[key];
+    if (value == null) return 0;
+    if (value is! int || value < 0) {
+      throw FormatException('云端媒体数据字段无效：$key');
     }
     return value;
   }

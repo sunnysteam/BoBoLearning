@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:bobo_learning/domain/models/app_update.dart';
 import 'package:bobo_learning/ui/core/app_theme.dart';
 import 'package:bobo_learning/ui/features/update/view_models/app_update_view_model.dart';
@@ -48,21 +50,32 @@ class _AppUpdatePromptHostState extends State<AppUpdatePromptHost> {
         !_dialogVisible) {
       _promptedVersionCode = update.versionCode;
       _dialogVisible = true;
-      WidgetsBinding.instance.addPostFrameCallback((_) => _showUpdateDialog(update));
+      _scheduleAfterFrame(() => unawaited(_showUpdateDialog(update)));
     }
 
     final message = viewModel.message;
     if (viewModel.phase == AppUpdatePhase.failed && message != null && message != _shownError) {
       _shownError = message;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
+      _scheduleAfterFrame(() {
         if (!mounted) {
           return;
         }
-        ScaffoldMessenger.maybeOf(
-          context,
-        )?.showSnackBar(SnackBar(content: Text(message), showCloseIcon: true));
+        ScaffoldMessenger.maybeOf(context)
+            ?.showSnackBar(SnackBar(content: Text(message), showCloseIcon: true));
       });
     }
+  }
+
+  /// 状态可能由后台下载轮询在静止页面中更新；登记回调后必须主动请求一帧，
+  /// 否则对话框会一直等到状态栏、触摸或生命周期变化带来下一帧才出现。
+  void _scheduleAfterFrame(VoidCallback callback) {
+    final binding = WidgetsBinding.instance;
+    binding.addPostFrameCallback((_) {
+      if (mounted) {
+        callback();
+      }
+    });
+    binding.ensureVisualUpdate();
   }
 
   Future<void> _showUpdateDialog(AppUpdate update) async {
@@ -139,9 +152,8 @@ class _UpdateReadyDialog extends StatelessWidget {
                     padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
                     child: Text(
                       '菠萝乐园 ${update.versionName}',
-                      style: Theme.of(
-                        context,
-                      ).textTheme.labelLarge?.copyWith(color: AppColors.tealDark),
+                      style: Theme.of(context).textTheme.labelLarge
+                          ?.copyWith(color: AppColors.tealDark),
                     ),
                   ),
                 ),

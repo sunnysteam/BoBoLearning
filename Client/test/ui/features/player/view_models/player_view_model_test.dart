@@ -210,6 +210,32 @@ void main() {
 
       expect(viewModel.currentErrorMessage, '视频加载超时，请检查网络后重新加载');
       expect(viewModel.isAutoPlayPending, isFalse);
+      expect(factory.controllers.single.wasDisposed, isTrue);
+      viewModel.dispose();
+    });
+
+    test('初始化持续收到分片进度时会重置静默超时', () async {
+      final initializeGate = Completer<void>();
+      final factory = _FakePlaybackControllerFactory(initializeGate: initializeGate);
+      final viewModel = PlayerViewModel(
+        items: [_video('1')],
+        initialIndex: 0,
+        controllerFactory: factory,
+        initializationTimeout: const Duration(milliseconds: 30),
+      );
+
+      final initialization = viewModel.initialize();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      factory.controllers.single.reportLoadingProgress();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      factory.controllers.single.reportLoadingProgress();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      initializeGate.complete();
+      await initialization;
+
+      expect(viewModel.currentSnapshot.isInitialized, isTrue);
+      expect(viewModel.currentErrorMessage, isNull);
+      expect(factory.controllers.single.wasDisposed, isFalse);
       viewModel.dispose();
     });
 
@@ -392,10 +418,19 @@ class _FakePlaybackController extends PlaybackController {
   Uri? posterUri;
   bool wasDisposed = false;
   bool wasReleased = false;
+  int _loadingProgressRevision = 0;
   PlaybackSnapshot _snapshot = const PlaybackSnapshot.loading();
 
   @override
   PlaybackSnapshot get snapshot => _snapshot;
+
+  @override
+  int get loadingProgressRevision => _loadingProgressRevision;
+
+  void reportLoadingProgress() {
+    _loadingProgressRevision += 1;
+    notifyListeners();
+  }
 
   @override
   Widget buildVideo() => const ColoredBox(color: Colors.blue);

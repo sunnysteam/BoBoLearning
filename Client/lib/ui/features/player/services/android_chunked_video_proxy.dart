@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 
 /// 把播放器的开放式 Range 请求转换为夸克可高速响应的固定长度分片请求。
 ///
@@ -13,6 +14,8 @@ class AndroidChunkedVideoProxy {
     required this.sourceLengthBytes,
     required Map<String, String> sourceHeaders,
     this.chunkSizeBytes = 4 * 1024 * 1024,
+    this.maxChunkAttempts = 3,
+    this.onProgress,
   }) : sourceHeaders = Map<String, String>.unmodifiable(sourceHeaders) {
     if (sourceLengthBytes <= 0) {
       throw ArgumentError.value(sourceLengthBytes, 'sourceLengthBytes', '必须大于 0');
@@ -20,12 +23,17 @@ class AndroidChunkedVideoProxy {
     if (chunkSizeBytes <= 0) {
       throw ArgumentError.value(chunkSizeBytes, 'chunkSizeBytes', '必须大于 0');
     }
+    if (maxChunkAttempts <= 0) {
+      throw ArgumentError.value(maxChunkAttempts, 'maxChunkAttempts', '必须大于 0');
+    }
   }
 
   final Uri sourceUri;
   final int sourceLengthBytes;
   final Map<String, String> sourceHeaders;
   final int chunkSizeBytes;
+  final int maxChunkAttempts;
+  final void Function(int receivedBytes)? onProgress;
 
   final HttpClient _client = HttpClient()
     ..connectionTimeout = const Duration(seconds: 15)
@@ -110,7 +118,9 @@ class AndroidChunkedVideoProxy {
       var cursor = range.start;
       while (!_disposed && cursor <= range.end) {
         final chunkEnd = min(cursor + chunkSizeBytes - 1, range.end);
-        await _pipeUpstreamChunk(response, cursor, chunkEnd);
+        final bytes = await _fetchUpstreamChunkWithRetry(cursor, chunkEnd);
+        response.add(bytes);
+        await response.flush();
         cursor = chunkEnd + 1;
       }
       await response.close();
@@ -124,7 +134,23 @@ class AndroidChunkedVideoProxy {
     }
   }
 
-  Future<void> _pipeUpstreamChunk(HttpResponse downstream, int start, int end) async {
+  Future<Uint8List> _fetchUpstreamChunkWithRetry(int start, int end) async {
+    Object? lastError;
+    for (var attempt = 1; attempt <= maxChunkAttempts; attempt += 1) {
+      try {
+        return await _fetchUpstreamChunk(start, end);
+      } on Object catch (error) {
+        lastError = error;
+        if (attempt >= maxChunkAttempts || !_isRetryable(error)) {
+          rethrow;
+        }
+        await Future<void>.delayed(Duration(milliseconds: attempt == 1 ? 150 : 400));
+      }
+    }
+    throw lastError ?? StateError('夸克分片读取失败');
+  }
+
+  Future<Uint8List> _fetchUpstreamChunk(int start, int end) async {
     final request = await _client.getUrl(sourceUri);
     request.followRedirects = false;
     request.headers.set(HttpHeaders.rangeHeader, 'bytes=$start-$end');
@@ -144,26 +170,44 @@ class AndroidChunkedVideoProxy {
     final upstream = await request.close();
     final expectedLength = end - start + 1;
     final contentRange = upstream.headers.value(HttpHeaders.contentRangeHeader);
+    if (_isTransientStatus(upstream.statusCode)) {
+      try {
+        await upstream.drain<void>();
+      } on Object {
+        // 临时失败响应的正文无需参与播放，读取失败也继续按原状态重试。
+      }
+      throw _RetryableChunkException('夸克分片暂时不可用：${upstream.statusCode}');
+    }
     if (upstream.statusCode != HttpStatus.partialContent ||
         !_matchesContentRange(contentRange, start, end) ||
         (upstream.contentLength >= 0 && upstream.contentLength != expectedLength)) {
       await upstream.drain<void>();
-      throw HttpException('夸克分片响应不完整', uri: sourceUri);
+      throw const _RetryableChunkException('夸克分片响应不完整');
     }
 
     var received = 0;
+    final builder = BytesBuilder(copy: false);
     await for (final bytes in upstream) {
       received += bytes.length;
       if (received > expectedLength) {
-        throw HttpException('夸克分片响应超过预期长度', uri: sourceUri);
+        throw const _RetryableChunkException('夸克分片响应超过预期长度');
       }
-      downstream.add(bytes);
+      builder.add(bytes);
+      onProgress?.call(received);
     }
     if (received != expectedLength) {
-      throw HttpException('夸克分片响应提前结束', uri: sourceUri);
+      throw const _RetryableChunkException('夸克分片响应提前结束');
     }
-    await downstream.flush();
+    return builder.takeBytes();
   }
+
+  static bool _isTransientStatus(int status) =>
+      status == HttpStatus.requestTimeout ||
+      status == HttpStatus.tooManyRequests ||
+      status >= HttpStatus.internalServerError;
+
+  static bool _isRetryable(Object error) =>
+      error is _RetryableChunkException || error is SocketException || error is TimeoutException;
 
   Future<void> dispose() async {
     if (_disposed) {
@@ -224,6 +268,15 @@ class AndroidChunkedVideoProxy {
     final bytes = List<int>.generate(24, (_) => random.nextInt(256), growable: false);
     return base64UrlEncode(bytes).replaceAll('=', '');
   }
+}
+
+class _RetryableChunkException implements Exception {
+  const _RetryableChunkException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
 }
 
 class _ByteRange {

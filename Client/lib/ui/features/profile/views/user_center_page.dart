@@ -1,14 +1,20 @@
+import 'dart:async';
+
 import 'package:bobo_learning/data/services/auth_api_service.dart';
+import 'package:bobo_learning/domain/models/app_update.dart';
 import 'package:bobo_learning/ui/core/app_theme.dart';
 import 'package:bobo_learning/ui/features/auth/view_models/auth_view_model.dart';
 import 'package:bobo_learning/ui/features/profile/views/favorites_page.dart';
 import 'package:bobo_learning/ui/features/profile/views/profile_scaffold.dart';
+import 'package:bobo_learning/ui/features/update/view_models/app_update_view_model.dart';
 import 'package:flutter/material.dart';
 
 /// 当前账号的个人资料与常用功能。
 class UserCenterPage extends StatelessWidget {
-  const UserCenterPage({required this.viewModel, super.key});
+  const UserCenterPage({required this.viewModel, required this.appUpdateViewModel, super.key});
+
   final AuthViewModel viewModel;
+  final AppUpdateViewModel appUpdateViewModel;
 
   Future<void> _editNickname(BuildContext context) async {
     final saved = await showDialog<bool>(
@@ -20,10 +26,90 @@ class UserCenterPage extends StatelessWidget {
     }
   }
 
+  Future<void> _handleUpdateTap(BuildContext context) async {
+    final phase = appUpdateViewModel.phase;
+    if (phase == AppUpdatePhase.downloading) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('新版本正在后台下载，完成后会提醒你安装')));
+      return;
+    }
+    if (phase == AppUpdatePhase.ready) {
+      final result = await appUpdateViewModel.install();
+      if (context.mounted && result == UpdateInstallResult.permissionRequired) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('请开启“允许来自此来源的应用”，返回后会继续安装')));
+      }
+      return;
+    }
+
+    await appUpdateViewModel.checkNow();
+    if (!context.mounted) {
+      return;
+    }
+    final feedback = switch (appUpdateViewModel.phase) {
+      AppUpdatePhase.idle => '当前已是最新版本',
+      AppUpdatePhase.disabled => '网页版会随服务端自动保持最新',
+      AppUpdatePhase.downloading => '发现新版本，正在后台下载',
+      // 就绪弹窗与失败提示由应用级升级提示统一展示，避免重复反馈。
+      AppUpdatePhase.checking ||
+      AppUpdatePhase.ready ||
+      AppUpdatePhase.installing ||
+      AppUpdatePhase.failed => null,
+    };
+    if (feedback != null) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(feedback)));
+    }
+  }
+
+  String _updateSubtitle() {
+    final info = appUpdateViewModel.platformInfo;
+    final currentVersion = info != null && info.supported
+        ? '当前版本 ${info.versionName}（构建 ${info.versionCode}）'
+        : null;
+    return switch (appUpdateViewModel.phase) {
+      AppUpdatePhase.disabled => '网页版随服务端自动保持最新',
+      AppUpdatePhase.checking => currentVersion == null ? '正在读取当前版本…' : '$currentVersion · 正在检查…',
+      AppUpdatePhase.downloading => _downloadSubtitle(currentVersion),
+      AppUpdatePhase.ready => currentVersion == null ? '新版本已下载，点击安装' : '$currentVersion · 新版本已下载',
+      AppUpdatePhase.installing =>
+        currentVersion == null ? '正在打开系统安装页面…' : '$currentVersion · 正在打开安装页面…',
+      AppUpdatePhase.failed => currentVersion == null ? '检查失败，点击重试' : '$currentVersion · 点击重试',
+      AppUpdatePhase.idle => currentVersion == null ? '点击查看当前版本并检查更新' : '$currentVersion · 点击检查',
+    };
+  }
+
+  String _downloadSubtitle(String? currentVersion) {
+    final progress = appUpdateViewModel.progress;
+    final progressText = progress == null ? '正在后台下载新版本' : '新版本下载 ${(progress * 100).round()}%';
+    return currentVersion == null ? progressText : '$currentVersion · $progressText';
+  }
+
+  Widget? _updateTrailing() {
+    final phase = appUpdateViewModel.phase;
+    if (phase == AppUpdatePhase.checking || phase == AppUpdatePhase.installing) {
+      return const SizedBox.square(
+        dimension: 22,
+        child: CircularProgressIndicator(strokeWidth: 2.4, color: AppColors.tealDark),
+      );
+    }
+    if (phase == AppUpdatePhase.downloading) {
+      return SizedBox.square(
+        dimension: 24,
+        child: CircularProgressIndicator(
+          value: appUpdateViewModel.progress,
+          strokeWidth: 2.4,
+          color: AppColors.tealDark,
+          backgroundColor: AppColors.teal.withValues(alpha: 0.14),
+        ),
+      );
+    }
+    return null;
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: viewModel,
+      listenable: Listenable.merge([viewModel, appUpdateViewModel]),
       builder: (context, _) {
         final user = viewModel.user;
         return ProfileScaffold(
@@ -93,6 +179,21 @@ class UserCenterPage extends StatelessWidget {
                   ),
                 ),
               ),
+              const SizedBox(height: 12),
+              _ActionTile(
+                key: const Key('主动检查更新'),
+                title: '检查更新',
+                subtitle: _updateSubtitle(),
+                icon: Icons.system_update_alt_rounded,
+                color: AppColors.tealDark,
+                background: AppColors.skyMist,
+                trailing: _updateTrailing(),
+                onTap:
+                    appUpdateViewModel.phase == AppUpdatePhase.checking ||
+                        appUpdateViewModel.phase == AppUpdatePhase.installing
+                    ? null
+                    : () => unawaited(_handleUpdateTap(context)),
+              ),
               const SizedBox(height: 24),
               _ActionTile(
                 title: '退出登录',
@@ -118,13 +219,16 @@ class _ActionTile extends StatelessWidget {
     required this.color,
     required this.background,
     required this.onTap,
+    this.trailing,
+    super.key,
   });
   final String title;
   final String subtitle;
   final IconData icon;
   final Color color;
   final Color background;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
+  final Widget? trailing;
 
   @override
   Widget build(BuildContext context) => Material(
@@ -158,7 +262,7 @@ class _ActionTile extends StatelessWidget {
               ),
             ),
             const SizedBox(width: 8),
-            Icon(Icons.chevron_right_rounded, color: color),
+            trailing ?? Icon(Icons.chevron_right_rounded, color: color),
           ],
         ),
       ),

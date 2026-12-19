@@ -1,4 +1,6 @@
-use std::{path::PathBuf, sync::Arc};
+mod cloud_filename;
+
+use std::{cmp::Reverse, path::PathBuf, sync::Arc};
 
 use axum::{
     Extension, Json, Router,
@@ -78,6 +80,8 @@ struct CloudMediaResponse {
     kind: &'static str,
     size_bytes: i64,
     modified_at: i64,
+    favorite_count: i64,
+    comment_count: i64,
     thumbnail_url: String,
     content_url: String,
     direct_content_url: String,
@@ -111,6 +115,7 @@ struct EdgeResolveQuery {
 struct EdgeLeaseResponse {
     url: String,
     puus: String,
+    playable_size_bytes: u64,
 }
 
 #[derive(Serialize)]
@@ -640,19 +645,34 @@ async fn list_cloud_media(state: AppState, kind: CloudMediaKind) -> Response {
     let supports_android_direct = cloud.supports_android_direct();
     match cloud.list_media(kind).await {
         Ok(entries) => {
-            let items = entries
+            let source = cloud_source_key(&cloud);
+            let category = match kind {
+                CloudMediaKind::Video => FavoriteCategory::CloudVideo,
+                CloudMediaKind::Photo => FavoriteCategory::CloudPhoto,
+            };
+            let engagement = match state.auth.media_engagement_counts(category, source).await {
+                Ok(counts) => counts,
+                Err(error) => {
+                    warn!("读取云端媒体互动计数失败，将显示为 0：{error:#}");
+                    Default::default()
+                }
+            };
+            let mut items: Vec<_> = entries
                 .into_iter()
                 .map(|entry| {
                     let id = entry.id;
+                    let counts = engagement.get(&id).copied().unwrap_or_default();
                     let content_url = format!("/api/v1/cloud/media/{id}/content");
                     CloudMediaResponse {
-                        source: cloud_source_key(&cloud),
+                        source,
                         id: id.clone(),
-                        title: entry.file_name.clone(),
-                        file_name: entry.file_name,
+                        file_name: cloud_filename::display_name(entry.kind, &entry.file_name),
+                        title: entry.file_name,
                         kind: entry.kind.as_str(),
                         size_bytes: entry.size_bytes,
                         modified_at: entry.modified_at,
+                        favorite_count: counts.favorite_count,
+                        comment_count: counts.comment_count,
                         thumbnail_url: format!("/api/v1/cloud/media/{id}/thumbnail"),
                         direct_content_url: if supports_direct {
                             format!("/api/v1/cloud/media/{id}/direct")
@@ -667,6 +687,10 @@ async fn list_cloud_media(state: AppState, kind: CloudMediaKind) -> Response {
                     }
                 })
                 .collect();
+            // 与已安装的客户端保持相同排序，每个条目只计算一次小写名称。
+            items.sort_by_cached_key(|item| {
+                Reverse((item.file_name.to_lowercase(), item.file_name.clone()))
+            });
             let mut response = Json(CloudMediaListResponse { items }).into_response();
             response
                 .headers_mut()
@@ -759,6 +783,7 @@ async fn resolve_quark_edge_lease(
             let mut response = Json(EdgeLeaseResponse {
                 url: lease.url.to_string(),
                 puus: lease.puus,
+                playable_size_bytes: lease.playable_size,
             })
             .into_response();
             response
@@ -1468,6 +1493,148 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn 微信与手机媒体按文件名时间混排且保留网盘原名和资源标识() {
+        use CloudMediaKind::{Photo, Video};
+        let entries = [
+            (Video, "v1", "VID_20261219_164416.mp4"),
+            (Video, "v2", "video_1797669857822.mp4"),
+            (Video, "v3", "VID_20261219_164418.mp4"),
+            (Photo, "p1", "IMG_20261219_170928.jpg"),
+            (Photo, "p2", "微信图片_20261219170929_466_53.jpg"),
+            (Photo, "p3", "IMG_20261219_170930.jpg"),
+        ]
+        .into_iter()
+        .map(|(kind, id, name)| crate::cloud::CloudMediaItem {
+            id: id.into(),
+            file_name: name.into(),
+            size_bytes: 10,
+            modified_at: 42,
+            kind,
+        })
+        .collect();
+        let cloud = crate::quark::QuarkCloud::with_cached_items_for_tests(entries).await;
+        let (_root, app, _) = test_app_with_cloud(Some(CloudSource::Quark(cloud)));
+
+        for (path, ids, original, display) in [
+            (
+                "/api/v1/cloud/videos",
+                ["v3", "v2", "v1"],
+                "video_1797669857822.mp4",
+                "VID_20261219_164417_822.mp4",
+            ),
+            (
+                "/api/v1/cloud/photos",
+                ["p3", "p2", "p1"],
+                "微信图片_20261219170929_466_53.jpg",
+                "IMG_20261219_170929_466_53.jpg",
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let items = json["items"].as_array().unwrap();
+            assert_eq!(
+                items
+                    .iter()
+                    .map(|item| item["id"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                ids
+            );
+            assert_eq!(items[1]["title"], original);
+            assert_eq!(items[1]["fileName"], display);
+            assert_eq!(items[1]["modifiedAt"], 42);
+            assert_eq!(
+                items[1]["contentUrl"],
+                format!("/api/v1/cloud/media/{}/content", ids[1])
+            );
+            assert_eq!(items[0]["title"], items[0]["fileName"]);
+            assert_eq!(items[2]["title"], items[2]["fileName"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn 云端列表返回真实互动计数且数据库读取失败时回退为零() {
+        let cloud = crate::quark::QuarkCloud::with_cached_items_for_tests(vec![
+            crate::cloud::CloudMediaItem {
+                id: "video".into(),
+                file_name: "视频.mp4".into(),
+                size_bytes: 10,
+                modified_at: 0,
+                kind: CloudMediaKind::Video,
+            },
+        ])
+        .await;
+        let (root, app, _) = test_app_with_cloud(Some(CloudSource::Quark(cloud)));
+
+        for payload in [
+            serde_json::json!({
+                "category":"cloud_video",
+                "source":"quark",
+                "mediaId":"video",
+                "isFavorite":true
+            }),
+            serde_json::json!({
+                "category":"cloud_video",
+                "source":"quark",
+                "mediaId":"video",
+                "content":"一起看",
+                "requestId":"cloud-count-comment"
+            }),
+        ] {
+            let endpoint = if payload.get("isFavorite").is_some() {
+                "/api/v1/favorites"
+            } else {
+                "/api/v1/comments"
+            };
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(endpoint)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+
+        async fn counts(app: Router) -> (i64, i64) {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/cloud/videos")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let json: serde_json::Value =
+                serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            (
+                json["items"][0]["favoriteCount"].as_i64().unwrap(),
+                json["items"][0]["commentCount"].as_i64().unwrap(),
+            )
+        }
+
+        assert_eq!(counts(app.clone()).await, (1, 1));
+        crate::auth::open_connection(&root.path().join("auth.db"))
+            .unwrap()
+            .execute_batch("DROP TABLE comments")
+            .unwrap();
+        assert_eq!(counts(app).await, (0, 0));
+    }
+
+    #[tokio::test]
     async fn 收藏接口认证校验幂等与取消闭环() {
         let (_root, app, id) = test_app();
         for method in [Method::GET, Method::POST] {
@@ -2146,6 +2313,8 @@ mod tests {
             kind: "video",
             size_bytes: 10,
             modified_at: 20,
+            favorite_count: 2,
+            comment_count: 3,
             thumbnail_url: "/thumbnail".to_owned(),
             content_url: "/content".to_owned(),
             direct_content_url: "/direct".to_owned(),
@@ -2156,6 +2325,21 @@ mod tests {
 
         assert_eq!(value["contentUrl"], "/content");
         assert_eq!(value["directContentUrl"], "/direct");
+        assert_eq!(value["favoriteCount"], 2);
+        assert_eq!(value["commentCount"], 3);
+    }
+
+    #[test]
+    fn 边缘租约发布有效可播放长度() {
+        let value = serde_json::to_value(EdgeLeaseResponse {
+            url: "https://example.quark.cn/video.mp4".to_owned(),
+            puus: "temporary".to_owned(),
+            playable_size_bytes: 117_531_144,
+        })
+        .unwrap();
+
+        assert_eq!(value["playableSizeBytes"], 117_531_144);
+        assert!(value.get("playable_size_bytes").is_none());
     }
 
     #[tokio::test]

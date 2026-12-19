@@ -25,7 +25,7 @@ COPY Client/web ./web
 COPY Client/assets ./assets
 COPY Client/analysis_options.yaml Client/.metadata ./
 COPY scripts/stamp-web-build.dart /workspace/scripts/stamp-web-build.dart
-RUN flutter build web --release --base-href=/ --no-web-resources-cdn \
+RUN flutter build web --release --wasm --base-href=/ --no-web-resources-cdn \
     "--dart-define=API_BASE_URL=${API_BASE_URL}" \
     && dart /workspace/scripts/stamp-web-build.dart \
         /workspace/Client/build/web "${WEB_BUILD_TIMESTAMP}"

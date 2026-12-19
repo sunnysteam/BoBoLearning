@@ -18,6 +18,8 @@ void main() {
       await viewModel.start();
 
       expect(viewModel.phase, AppUpdatePhase.downloading);
+      expect(viewModel.platformInfo?.versionName, '0.1.0');
+      expect(viewModel.platformInfo?.versionCode, 1);
       expect(platform.startedUpdate, _update);
       expect(platform.startCount, 1);
     });
@@ -69,7 +71,24 @@ void main() {
       await viewModel.start();
 
       expect(viewModel.phase, AppUpdatePhase.disabled);
+      expect(viewModel.platformInfo?.supported, isFalse);
       expect(repository.requestCount, 0);
+    });
+
+    test('主动检查忽略自动检查间隔并重新请求升级清单', () async {
+      final repository = _FakeAppUpdateRepository(null);
+      final viewModel = AppUpdateViewModel(
+        repository: repository,
+        platform: _FakeAppUpdatePlatform(),
+        minimumCheckInterval: const Duration(days: 1),
+      );
+      addTearDown(viewModel.dispose);
+
+      await viewModel.start();
+      await viewModel.checkNow();
+
+      expect(viewModel.phase, AppUpdatePhase.idle);
+      expect(repository.requestCount, 2);
     });
   });
 }

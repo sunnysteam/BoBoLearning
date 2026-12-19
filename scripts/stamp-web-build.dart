@@ -40,43 +40,32 @@ void main(List<String> arguments) {
     _fail('Web 构建产物缺少 assets 静态资源目录');
   }
 
-  final stampedMainName = 'main.$buildTimestamp.dart.js';
-  final fixedMainFile = File(
-    '${buildDirectory.path}${Platform.pathSeparator}main.dart.js',
+  final stampedMainName = _stampMainArtifact(
+    buildDirectory: buildDirectory,
+    buildTimestamp: buildTimestamp,
+    suffix: 'dart.js',
+    requiredArtifact: true,
+  )!;
+  final stampedWasmName = _stampMainArtifact(
+    buildDirectory: buildDirectory,
+    buildTimestamp: buildTimestamp,
+    suffix: 'dart.wasm',
+    requiredArtifact: false,
   );
-  final existingStampedMainFiles = buildDirectory
-      .listSync()
-      .whereType<File>()
-      .where(
-        (file) =>
-            RegExp(r'^main\.\d{14}\.dart\.js$')
-                .hasMatch(file.uri.pathSegments.last),
-      )
-      .toList();
-  final stampedMainFile = File(
-    '${buildDirectory.path}${Platform.pathSeparator}$stampedMainName',
+  final stampedMjsName = _stampMainArtifact(
+    buildDirectory: buildDirectory,
+    buildTimestamp: buildTimestamp,
+    suffix: 'dart.mjs',
+    requiredArtifact: false,
   );
-
-  File sourceMainFile;
-  if (fixedMainFile.existsSync()) {
-    sourceMainFile = fixedMainFile;
-  } else if (existingStampedMainFiles.length == 1) {
-    sourceMainFile = existingStampedMainFiles.single;
-  } else {
-    _fail('Web 构建产物缺少唯一可识别的 main.dart.js 主程序');
+  if ((stampedWasmName == null) != (stampedMjsName == null)) {
+    _fail('WebAssembly 构建产物必须同时包含 main.dart.wasm 与 main.dart.mjs');
   }
-
-  for (final file in existingStampedMainFiles) {
-    if (file.path != sourceMainFile.path && file.existsSync()) {
-      file.deleteSync();
-    }
-  }
-  if (sourceMainFile.path != stampedMainFile.path) {
-    if (stampedMainFile.existsSync()) {
-      stampedMainFile.deleteSync();
-    }
-    sourceMainFile.renameSync(stampedMainFile.path);
-  }
+  final stampedMainArtifacts = <String, String>{
+    'dart.js': stampedMainName,
+    if (stampedWasmName != null) 'dart.wasm': stampedWasmName,
+    if (stampedMjsName != null) 'dart.mjs': stampedMjsName,
+  };
 
   final stampedIndex = indexFile.readAsStringSync().replaceFirst(
     RegExp(r'flutter_bootstrap\.js(?:\?v=\d{14})?'),
@@ -86,6 +75,17 @@ void main(List<String> arguments) {
     RegExp(r'"mainJsPath":"main(?:\.\d{14})?\.dart\.js(?:\?v=\d{14})?"'),
     '"mainJsPath":"$stampedMainName"',
   );
+  if (stampedWasmName != null && stampedMjsName != null) {
+    stampedBootstrap = stampedBootstrap
+        .replaceFirst(
+          RegExp(r'"mainWasmPath":"main(?:\.\d{14})?\.dart\.wasm"'),
+          '"mainWasmPath":"$stampedWasmName"',
+        )
+        .replaceFirst(
+          RegExp(r'"jsSupportRuntimePath":"main(?:\.\d{14})?\.dart\.mjs"'),
+          '"jsSupportRuntimePath":"$stampedMjsName"',
+        );
+  }
   // 主程序更新后不能复用旧字体子集或着色器，所有 Flutter 资源使用同一版本目录。
   // 保留原 assets 目录供独立 APK 下载页等静态页面使用。
   final assetBase = 'build-assets/$buildTimestamp/';
@@ -99,16 +99,22 @@ void main(List<String> arguments) {
         '_flutter.loader.load({\n  config: { assetBase: "$assetBase" },',
       );
   final originalServiceWorker = serviceWorkerFile.readAsStringSync();
-  final serviceWorkerMainPattern = RegExp(r'main(?:\.\d{14})?\.dart\.js');
-  final serviceWorkerReferencesMain = serviceWorkerMainPattern.hasMatch(
-    originalServiceWorker,
+  var serviceWorkerReferencesMain = false;
+  var stampedServiceWorker = originalServiceWorker;
+  for (final artifact in stampedMainArtifacts.entries) {
+    final pattern = RegExp(
+      'main(?:\\.\\d{14})?\\.${RegExp.escape(artifact.key)}',
+    );
+    serviceWorkerReferencesMain |= pattern.hasMatch(originalServiceWorker);
+    stampedServiceWorker = stampedServiceWorker.replaceAll(
+      pattern,
+      artifact.value,
+    );
+  }
+  stampedServiceWorker = stampedServiceWorker.replaceAllMapped(
+    RegExp(r'''(["'])(?:build-assets/\d{14}/)?assets/'''),
+    (match) => '${match[1]}${assetBase}assets/',
   );
-  final stampedServiceWorker = originalServiceWorker
-      .replaceAll(serviceWorkerMainPattern, stampedMainName)
-      .replaceAllMapped(
-        RegExp(r'''(["'])(?:build-assets/\d{14}/)?assets/'''),
-        (match) => '${match[1]}${assetBase}assets/',
-      );
 
   if (!stampedIndex.contains('flutter_bootstrap.js?v=$buildTimestamp')) {
     _fail('未能在 index.html 中写入启动脚本时间戳');
@@ -116,18 +122,33 @@ void main(List<String> arguments) {
   if (!stampedBootstrap.contains('"mainJsPath":"$stampedMainName"')) {
     _fail('未能在 flutter_bootstrap.js 中写入带时间戳的主程序文件名');
   }
+  if (stampedWasmName != null &&
+      (!stampedBootstrap.contains('"mainWasmPath":"$stampedWasmName"') ||
+          !stampedBootstrap.contains(
+            '"jsSupportRuntimePath":"$stampedMjsName"',
+          ))) {
+    _fail('未能在 flutter_bootstrap.js 中写入带时间戳的 Wasm 主程序');
+  }
   if (!stampedBootstrap.contains('config: { assetBase: "$assetBase" }')) {
     _fail('未能在 flutter_bootstrap.js 中写入版本化静态资源地址');
   }
   if (serviceWorkerReferencesMain &&
-      !stampedServiceWorker.contains(stampedMainName)) {
+      !stampedMainArtifacts.values.any(stampedServiceWorker.contains)) {
     _fail('未能同步 flutter_service_worker.js 中的主程序文件名');
   }
-  if (stampedServiceWorker.contains('main.dart.js')) {
-    _fail('flutter_service_worker.js 仍引用固定名 main.dart.js');
-  }
-  if (!stampedMainFile.existsSync() || fixedMainFile.existsSync()) {
-    _fail('主程序文件未正确重命名为 $stampedMainName');
+  for (final artifact in stampedMainArtifacts.entries) {
+    if (stampedServiceWorker.contains('main.${artifact.key}')) {
+      _fail('flutter_service_worker.js 仍引用固定名 main.${artifact.key}');
+    }
+    final stampedFile = File(
+      '${buildDirectory.path}${Platform.pathSeparator}${artifact.value}',
+    );
+    final fixedFile = File(
+      '${buildDirectory.path}${Platform.pathSeparator}main.${artifact.key}',
+    );
+    if (!stampedFile.existsSync() || fixedFile.existsSync()) {
+      _fail('主程序文件未正确重命名为 ${artifact.value}');
+    }
   }
 
   _copyAssets(
@@ -137,8 +158,57 @@ void main(List<String> arguments) {
   indexFile.writeAsStringSync(stampedIndex);
   bootstrapFile.writeAsStringSync(stampedBootstrap);
   serviceWorkerFile.writeAsStringSync(stampedServiceWorker);
-  stdout.writeln('Web 构建版本文件生成完成：$stampedMainName');
+  stdout.writeln('Web 构建版本文件生成完成：${stampedMainArtifacts.values.join(', ')}');
   stdout.writeln('Flutter 静态资源版本目录：${assetBase}assets/');
+}
+
+String? _stampMainArtifact({
+  required Directory buildDirectory,
+  required String buildTimestamp,
+  required String suffix,
+  required bool requiredArtifact,
+}) {
+  final fixedName = 'main.$suffix';
+  final stampedName = 'main.$buildTimestamp.$suffix';
+  final fixedFile = File(
+    '${buildDirectory.path}${Platform.pathSeparator}$fixedName',
+  );
+  final existingStampedFiles = buildDirectory
+      .listSync()
+      .whereType<File>()
+      .where(
+        (file) =>
+            RegExp('^main\\.\\d{14}\\.${RegExp.escape(suffix)}\$')
+                .hasMatch(file.uri.pathSegments.last),
+      )
+      .toList();
+
+  File? sourceFile;
+  if (fixedFile.existsSync()) {
+    sourceFile = fixedFile;
+  } else if (existingStampedFiles.length == 1) {
+    sourceFile = existingStampedFiles.single;
+  } else if (existingStampedFiles.isNotEmpty || requiredArtifact) {
+    _fail('Web 构建产物缺少唯一可识别的 $fixedName 主程序');
+  } else {
+    return null;
+  }
+
+  final stampedFile = File(
+    '${buildDirectory.path}${Platform.pathSeparator}$stampedName',
+  );
+  for (final file in existingStampedFiles) {
+    if (file.path != sourceFile.path && file.existsSync()) {
+      file.deleteSync();
+    }
+  }
+  if (sourceFile.path != stampedFile.path) {
+    if (stampedFile.existsSync()) {
+      stampedFile.deleteSync();
+    }
+    sourceFile.renameSync(stampedFile.path);
+  }
+  return stampedName;
 }
 
 void _copyAssets(Directory source, Directory target) {

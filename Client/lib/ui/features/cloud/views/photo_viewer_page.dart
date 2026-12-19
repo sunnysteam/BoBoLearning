@@ -253,17 +253,20 @@ class _PhotoViewerPageState extends State<PhotoViewerPage> {
                     child: SafeArea(
                       top: false,
                       left: false,
-                      child: MediaActions(
-                        key: ValueKey('照片收藏-${item.id}'),
-                        item: FavoriteItem(
-                          ref: FavoriteRef(
-                            category: FavoriteCategory.cloudPhoto,
-                            source: item.source,
-                            mediaId: item.id,
+                      child: ViewerControlVisibility(
+                        visible: _controlsVisible,
+                        child: MediaActions(
+                          key: ValueKey('照片收藏-${item.id}'),
+                          item: FavoriteItem(
+                            ref: FavoriteRef(
+                              category: FavoriteCategory.cloudPhoto,
+                              source: item.source,
+                              mediaId: item.id,
+                            ),
+                            title: item.fileName,
+                            createdAt: DateTime.now(),
+                            coverUri: item.thumbnailUri,
                           ),
-                          title: item.fileName,
-                          createdAt: DateTime.now(),
-                          coverUri: item.thumbnailUri,
                         ),
                       ),
                     ),

@@ -4,11 +4,18 @@ import 'package:flutter/material.dart';
 
 /// 首页书架与文件夹详情页共用的视频封面卡片。
 class VideoCard extends StatelessWidget {
-  const VideoCard({required this.video, required this.colorIndex, required this.onTap, super.key});
+  const VideoCard({
+    required this.video,
+    required this.colorIndex,
+    required this.onTap,
+    this.info,
+    super.key,
+  });
 
   final VideoItem video;
   final int colorIndex;
   final VoidCallback onTap;
+  final Widget? info;
 
   @override
   Widget build(BuildContext context) {
@@ -16,6 +23,7 @@ class VideoCard extends StatelessWidget {
     final accent = accentColors[colorIndex % accentColors.length];
     final titleStyle = Theme.of(context).textTheme.titleMedium;
     final titleSlotHeight = _measureTwoLineTitleHeight(context, titleStyle);
+    final hasInfo = info != null;
     return Semantics(
       button: true,
       label: '播放${video.title}',
@@ -77,34 +85,38 @@ class VideoCard extends StatelessWidget {
                 ),
               ),
               Padding(
-                padding: const EdgeInsets.fromLTRB(16, 14, 14, 15),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Padding(
-                      padding: EdgeInsets.only(top: (titleSlotHeight / 4) - 4.5),
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(color: accent, shape: BoxShape.circle),
-                        child: const SizedBox.square(dimension: 9),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: SizedBox(
-                        key: Key('视频标题区域-${video.id}'),
-                        height: titleSlotHeight,
-                        child: Align(
-                          alignment: Alignment.topLeft,
-                          child: Text(
-                            video.title,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: titleStyle,
+                padding: hasInfo
+                    ? const EdgeInsets.fromLTRB(12, 10, 12, 11)
+                    : const EdgeInsets.fromLTRB(16, 14, 14, 15),
+                child: SizedBox(
+                  height: hasInfo ? 24 : titleSlotHeight,
+                  child:
+                      info ??
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Padding(
+                            padding: EdgeInsets.only(top: (titleSlotHeight / 4) - 4.5),
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(color: accent, shape: BoxShape.circle),
+                              child: const SizedBox.square(dimension: 9),
+                            ),
                           ),
-                        ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Align(
+                              key: Key('视频标题区域-${video.id}'),
+                              alignment: Alignment.topLeft,
+                              child: Text(
+                                video.title,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: titleStyle,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
-                    ),
-                  ],
                 ),
               ),
             ],

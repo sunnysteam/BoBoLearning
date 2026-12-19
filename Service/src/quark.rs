@@ -97,6 +97,7 @@ struct QuarkCloudInner {
 pub struct QuarkEdgeLease {
     pub url: Url,
     pub puus: String,
+    pub playable_size: u64,
 }
 
 /// Android 客户端直连租约；额外提供剔除手机私有尾部后的真实可播放长度。
@@ -306,19 +307,18 @@ impl QuarkCloud {
         &self.inner.root_path
     }
 
-    /// 递归返回目标目录下的指定媒体类型，并按文件名倒序稳定排列。
+    /// 保留递归目录的原名和顺序，展示名排序由列表接口统一处理。
     pub async fn list_media(
         &self,
         kind: CloudMediaKind,
     ) -> std::result::Result<Vec<CloudMediaItem>, QuarkCloudError> {
-        let mut items = self
+        let items = self
             .load_catalog(false)
             .await?
             .into_iter()
             .filter(|entry| entry.item.kind == kind)
             .map(|entry| entry.item)
             .collect::<Vec<_>>();
-        sort_by_file_name_desc(&mut items);
         Ok(items)
     }
 
@@ -367,8 +367,12 @@ impl QuarkCloud {
         id: &str,
         force_refresh: bool,
     ) -> std::result::Result<QuarkEdgeLease, QuarkCloudError> {
-        self.ensure_entry(id).await?;
+        let entry = self.find_entry(id).await?;
         let url = self.resolve_download_url(id, force_refresh).await?;
+        let playable_size = self
+            .resolve_playable_size(&entry, url.clone())
+            .await
+            .unwrap_or_else(|| u64::try_from(entry.item.size_bytes).unwrap_or_default());
         let puus = self
             .inner
             .cookie_store
@@ -376,7 +380,11 @@ impl QuarkCloud {
             .await
             .filter(|value| !value.is_empty())
             .ok_or(QuarkCloudError::Unauthorized)?;
-        Ok(QuarkEdgeLease { url, puus })
+        Ok(QuarkEdgeLease {
+            url,
+            puus,
+            playable_size,
+        })
     }
 
     /// 获取 Android 客户端直连所需信息。可播放长度由服务端统一探测，避免播放器
@@ -1080,10 +1088,6 @@ where
 
 fn sort_quark_entries(entries: &mut [QuarkMediaEntry]) {
     entries.sort_by(|left, right| natord::compare(&right.item.file_name, &left.item.file_name));
-}
-
-fn sort_by_file_name_desc(items: &mut [CloudMediaItem]) {
-    items.sort_by(|left, right| natord::compare(&right.file_name, &left.file_name));
 }
 
 fn api_code_is_success(code: &Value) -> bool {

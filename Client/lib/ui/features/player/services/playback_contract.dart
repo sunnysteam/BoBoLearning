@@ -44,6 +44,10 @@ class PlaybackSnapshot {
 abstract class PlaybackController extends ChangeNotifier {
   PlaybackSnapshot get snapshot;
 
+  /// 单调递增的加载进度版本。底层收到新的媒体字节时递增，用于把初始化超时
+  /// 解释为“连续无进度”，而不是限制大文件的总准备时长。
+  int get loadingProgressRevision => 0;
+
   /// 原生平台画面不能与相邻页面同时驻留，切换时需要独占显示并及时释放。
   bool get usesExclusiveVideoView => false;
 

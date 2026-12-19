@@ -15,8 +15,8 @@ void main() {
       return http.Response.bytes(
         utf8.encode('''
           {"items":[
-            {"id":"1","title":"A.mp4","fileName":"A.mp4","kind":"video","sizeBytes":10,"modifiedAt":20,"thumbnailUrl":"/api/v1/cloud/media/1/thumbnail","contentUrl":"/api/v1/cloud/media/1/content","directContentUrl":"/api/v1/cloud/media/1/direct"},
-            {"id":"2","title":"C.mp4","fileName":"C.mp4","kind":"video","sizeBytes":30,"modifiedAt":40,"thumbnailUrl":"/api/v1/cloud/media/2/thumbnail","contentUrl":"/api/v1/cloud/media/2/content","directContentUrl":"/api/v1/cloud/media/2/direct","edgeContentUrl":"/api/v1/cloud/media/2/direct","androidDirectLeaseUrl":"/api/v1/cloud/media/2/android-direct-lease"}
+            {"id":"1","title":"A.mp4","fileName":"A.mp4","kind":"video","sizeBytes":10,"modifiedAt":20,"favoriteCount":2,"commentCount":5,"thumbnailUrl":"/api/v1/cloud/media/1/thumbnail","contentUrl":"/api/v1/cloud/media/1/content","directContentUrl":"/api/v1/cloud/media/1/direct"},
+            {"id":"2","title":"C.mp4","fileName":"C.mp4","kind":"video","sizeBytes":30,"modifiedAt":40,"favoriteCount":7,"commentCount":11,"thumbnailUrl":"/api/v1/cloud/media/2/thumbnail","contentUrl":"/api/v1/cloud/media/2/content","directContentUrl":"/api/v1/cloud/media/2/direct","edgeContentUrl":"/api/v1/cloud/media/2/direct","androidDirectLeaseUrl":"/api/v1/cloud/media/2/android-direct-lease"}
           ]}
         '''),
         200,
@@ -33,6 +33,8 @@ void main() {
     final items = await repository.fetchMedia(CloudMediaKind.video);
 
     expect(items.map((item) => item.fileName), ['C.mp4', 'A.mp4']);
+    expect(items.first.favoriteCount, 7);
+    expect(items.first.commentCount, 11);
     expect(
       items.first.contentUri.toString(),
       'https://example.test/server/api/v1/cloud/media/2/content',

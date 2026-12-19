@@ -23,6 +23,7 @@ class AppUpdateViewModel extends ChangeNotifier {
   final Duration minimumCheckInterval;
 
   AppUpdatePhase _phase = AppUpdatePhase.idle;
+  AppPlatformInfo? _platformInfo;
   AppUpdate? _update;
   double? _progress;
   String? _message;
@@ -32,11 +33,15 @@ class AppUpdateViewModel extends ChangeNotifier {
   bool _disposed = false;
 
   AppUpdatePhase get phase => _phase;
+  AppPlatformInfo? get platformInfo => _platformInfo;
   AppUpdate? get update => _update;
   double? get progress => _progress;
   String? get message => _message;
 
   Future<void> start() => _checkForUpdate(force: true);
+
+  /// 忽略自动检查间隔，立即读取当前安装版本并检查一次更新。
+  Future<void> checkNow() => _checkForUpdate(force: true);
 
   Future<void> onAppResumed() async {
     if (_disposed || _working || _phase == AppUpdatePhase.disabled) {
@@ -89,6 +94,7 @@ class AppUpdateViewModel extends ChangeNotifier {
     _setState(phase: AppUpdatePhase.checking, clearMessage: true);
     try {
       final platformInfo = await platform.getPlatformInfo();
+      _platformInfo = platformInfo;
       if (!platformInfo.supported) {
         _setState(phase: AppUpdatePhase.disabled, clearMessage: true);
         return;

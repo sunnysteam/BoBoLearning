@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use anyhow::{Context, Result};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -33,6 +35,13 @@ pub struct FavoriteRecord {
     pub created_at: i64,
 }
 
+/// 列表页使用的聚合互动数据；计数覆盖全部用户。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MediaEngagementCounts {
+    pub favorite_count: i64,
+    pub comment_count: i64,
+}
+
 pub const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS favorites (
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     category TEXT NOT NULL CHECK(category IN ('early_learning', 'cloud_video', 'cloud_photo')),
@@ -42,9 +51,47 @@ pub const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS favorites (
     created_at INTEGER NOT NULL,
     PRIMARY KEY(user_id, category, source, media_id)
 );
-CREATE INDEX IF NOT EXISTS idx_favorites_user_created ON favorites(user_id, created_at DESC);";
+CREATE INDEX IF NOT EXISTS idx_favorites_user_created ON favorites(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_favorites_media ON favorites(category, source, media_id);";
 
 impl AuthService {
+    /// 一次读取某一分类与来源下的全部互动计数，避免媒体列表产生 N+1 查询。
+    pub async fn media_engagement_counts(
+        &self,
+        category: FavoriteCategory,
+        source: &str,
+    ) -> Result<HashMap<String, MediaEngagementCounts>> {
+        let path = self.database_path.clone();
+        let category = category.as_str().to_owned();
+        let source = source.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let connection = open_connection(&path)?;
+            let mut query = connection.prepare(
+                "SELECT media_id, SUM(favorite_count), SUM(comment_count)
+                 FROM (
+                   SELECT media_id, COUNT(*) AS favorite_count, 0 AS comment_count
+                   FROM favorites WHERE category=?1 AND source=?2 GROUP BY media_id
+                   UNION ALL
+                   SELECT media_id, 0 AS favorite_count, COUNT(*) AS comment_count
+                   FROM comments WHERE category=?1 AND source=?2 GROUP BY media_id
+                 ) GROUP BY media_id",
+            )?;
+            let rows = query.query_map(params![category, source], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    MediaEngagementCounts {
+                        favorite_count: row.get(1)?,
+                        comment_count: row.get(2)?,
+                    },
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<HashMap<_, _>>>()
+                .context("读取媒体互动计数失败")
+        })
+        .await
+        .context("读取媒体互动计数任务异常退出")?
+    }
+
     pub async fn list_favorites(&self, user_id: i64) -> Result<Vec<FavoriteRecord>> {
         let path = self.database_path.clone();
         tokio::task::spawn_blocking(move || {
@@ -171,6 +218,56 @@ mod tests {
         assert_eq!(
             restored.list_favorites(2).await.unwrap()[0].title,
             "另一个用户"
+        );
+    }
+
+    #[tokio::test]
+    async fn 互动计数按分类来源聚合全部用户() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("users.db");
+        let service = AuthService::for_tests(path.clone());
+        let connection = open_connection(&path).unwrap();
+        connection
+            .execute(
+                "INSERT INTO users(username,password_hash,created_at) VALUES ('other','hash',0)",
+                [],
+            )
+            .unwrap();
+        for user_id in [1, 2] {
+            connection
+                .execute(
+                    "INSERT INTO favorites(user_id,category,source,media_id,title,created_at)
+                     VALUES (?1,'cloud_video','quark','video-1','视频',0)",
+                    [user_id],
+                )
+                .unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO comments(user_id,category,source,media_id,content,request_id,created_at)
+                 VALUES (1,'cloud_video','quark','video-1','好看','request-1',0),
+                        (2,'cloud_video','quark','video-1','一起看','request-2',0)",
+                [],
+            )
+            .unwrap();
+
+        let counts = service
+            .media_engagement_counts(FavoriteCategory::CloudVideo, "quark")
+            .await
+            .unwrap();
+        assert_eq!(
+            counts["video-1"],
+            MediaEngagementCounts {
+                favorite_count: 2,
+                comment_count: 2,
+            }
+        );
+        assert!(
+            service
+                .media_engagement_counts(FavoriteCategory::CloudPhoto, "quark")
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 }

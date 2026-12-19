@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:bobo_learning/domain/models/video_item.dart';
+import 'package:bobo_learning/ui/core/app_liquid_glass.dart';
 import 'package:bobo_learning/ui/core/app_theme.dart';
 import 'package:bobo_learning/ui/core/immersive_viewer.dart';
 import 'package:bobo_learning/ui/features/player/services/fullscreen_contract.dart';
@@ -145,6 +146,8 @@ void main() {
     await tester.pump(const Duration(milliseconds: 250));
 
     expect(_topControlsOpacity(tester), 0);
+    expect(_mediaActionsOpacity(tester), 0);
+    expect(_mediaActionsIgnorePointer(tester), isTrue);
     expect(controller.snapshot.isPlaying, isTrue);
     final picture = tester.getRect(find.byKey(const Key('视频画面-1')));
 
@@ -152,6 +155,8 @@ void main() {
     await tester.pump();
 
     expect(_topControlsOpacity(tester), 1);
+    expect(_mediaActionsOpacity(tester), 1);
+    expect(_mediaActionsIgnorePointer(tester), isFalse);
     expect(controller.snapshot.isPlaying, isTrue);
 
     await tester.tapAt(picture.center);
@@ -383,10 +388,9 @@ void main() {
       tester.getSize(find.byKey(const Key('视频序号玻璃容器'))).height,
       tester.getSize(find.byKey(const Key('视频标题玻璃容器'))).height,
     );
-    expect(tester.widget<ViewerGlassTopBar>(find.byType(ViewerGlassTopBar)).stableBackdrop, isTrue);
     expect(
       tester.widget<AdaptiveLiquidGlassLayer>(find.byKey(const Key('视频顶部液态玻璃组'))).quality,
-      GlassQuality.standard,
+      AppLiquidGlass.videoQuality,
     );
     expect(
       tester
@@ -414,12 +418,8 @@ void main() {
     expect(find.byType(ViewerBackdrop), findsOneWidget);
     expect(find.byKey(const ValueKey('视频顶部玻璃-普通')), findsOneWidget);
     expect(
-      tester.widget<ViewerGlassTopBar>(find.byType(ViewerGlassTopBar)).stableBackdrop,
-      isFalse,
-    );
-    expect(
       tester.widget<AdaptiveLiquidGlassLayer>(find.byKey(const Key('视频顶部液态玻璃组'))).quality,
-      GlassQuality.premium,
+      AppLiquidGlass.videoQuality,
     );
   });
 
@@ -616,6 +616,12 @@ void main() {
     expect(controller.volumeChanges, [0, 1]);
   });
 }
+
+double _mediaActionsOpacity(WidgetTester tester) =>
+    tester.widget<AnimatedOpacity>(find.byKey(const Key('详情悬浮操作显隐'))).opacity;
+
+bool _mediaActionsIgnorePointer(WidgetTester tester) =>
+    tester.widget<IgnorePointer>(find.byKey(const Key('详情悬浮操作命中控制'))).ignoring;
 
 VideoItem _video(String id, String title) {
   return VideoItem(

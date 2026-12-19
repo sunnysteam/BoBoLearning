@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'package:bobo_learning/app.dart';
 import 'package:bobo_learning/config/app_config.dart';
 import 'package:bobo_learning/data/services/auth_session_store.dart';
+import 'package:bobo_learning/domain/models/app_update.dart';
+import 'package:bobo_learning/ui/features/update/services/app_update_platform.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -14,6 +16,13 @@ void main() {
     await _openProfile(tester, harness);
     expect(find.text('yxb'), findsOneWidget);
     expect(find.text('登录账号：yxb'), findsOneWidget);
+    await tester.ensureVisible(find.byKey(const Key('主动检查更新')));
+    expect(find.text('检查更新'), findsOneWidget);
+    expect(find.text('网页版随服务端自动保持最新'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('主动检查更新')));
+    await tester.pumpAndSettle();
+    expect(find.text('网页版会随服务端自动保持最新'), findsOneWidget);
+    await tester.ensureVisible(find.text('更改昵称'));
     await tester.tap(find.text('更改昵称'));
     await tester.pumpAndSettle();
     await tester.enterText(find.byKey(const Key('昵称输入框')), ' ');
@@ -42,6 +51,23 @@ void main() {
     expect(harness.store.token, isNull);
     expect(find.text('进入乐园'), findsOneWidget);
     expect(find.text('用户中心'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Android 显示当前版本并可主动检查更新', (tester) async {
+    final harness = _Harness();
+    final platform = _ProfileUpdatePlatform();
+    await _openProfile(tester, harness, appUpdatePlatform: platform);
+
+    await tester.ensureVisible(find.byKey(const Key('主动检查更新')));
+    expect(find.textContaining('当前版本 0.3.15（构建 31）'), findsOneWidget);
+    expect(harness.updateChecks, 1);
+
+    await tester.tap(find.byKey(const Key('主动检查更新')));
+    await tester.pumpAndSettle();
+
+    expect(harness.updateChecks, 2);
+    expect(find.text('当前已是最新版本'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -100,12 +126,17 @@ void main() {
   }
 }
 
-Future<void> _openProfile(WidgetTester tester, _Harness harness) async {
+Future<void> _openProfile(
+  WidgetTester tester,
+  _Harness harness, {
+  AppUpdatePlatform? appUpdatePlatform,
+}) async {
   await tester.pumpWidget(
     BoBoLearningApp(
       config: AppConfig(apiBaseUri: Uri.parse('https://service.test/api/v1/')),
       httpClient: harness.client,
       authSessionStore: harness.store,
+      appUpdatePlatform: appUpdatePlatform ?? _UnsupportedUpdatePlatform(),
     ),
   );
   await tester.pumpAndSettle();
@@ -120,7 +151,12 @@ class _Harness {
   bool failSave = false;
   bool unauthorized = false;
   bool loggedOut = false;
+  int updateChecks = 0;
   late final client = MockClient((request) async {
+    if (request.url.path.endsWith('/app-updates/latest')) {
+      updateChecks++;
+      return http.Response('', 204);
+    }
     if (request.url.path.endsWith('/favorites')) {
       return http.Response('{"items":[]}', 200, headers: {'content-type': 'application/json'});
     }
@@ -152,6 +188,37 @@ class _Harness {
       headers: {'content-type': 'application/json; charset=utf-8'},
     );
   });
+}
+
+class _ProfileUpdatePlatform implements AppUpdatePlatform {
+  @override
+  Future<AppPlatformInfo> getPlatformInfo() async =>
+      const AppPlatformInfo(supported: true, versionName: '0.3.15', versionCode: 31);
+
+  @override
+  Future<UpdateDownloadSnapshot> getDownloadStatus() async =>
+      const UpdateDownloadSnapshot.notFound();
+
+  @override
+  Future<UpdateInstallResult> installDownloadedUpdate() async => UpdateInstallResult.opened;
+
+  @override
+  Future<void> startDownload(AppUpdate update) async {}
+}
+
+class _UnsupportedUpdatePlatform implements AppUpdatePlatform {
+  @override
+  Future<AppPlatformInfo> getPlatformInfo() async => const AppPlatformInfo.unsupported();
+
+  @override
+  Future<UpdateDownloadSnapshot> getDownloadStatus() async =>
+      const UpdateDownloadSnapshot.notFound();
+
+  @override
+  Future<UpdateInstallResult> installDownloadedUpdate() async => UpdateInstallResult.opened;
+
+  @override
+  Future<void> startDownload(AppUpdate update) async {}
 }
 
 class _Store implements AuthSessionStore {

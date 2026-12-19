@@ -10,7 +10,7 @@ use password_auth::{generate_hash, verify_password};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
-const DATABASE_VERSION: i64 = 4;
+const DATABASE_VERSION: i64 = 5;
 const MAX_ACTIVE_SESSIONS_PER_USER: i64 = 20;
 #[cfg(test)]
 pub const TEST_SESSION_TOKEN: &str = "bobo-learning-test-session";
@@ -372,6 +372,16 @@ fn initialize_database(path: &Path, username: &str, password: &str) -> Result<()
             .context("创建评论表失败")?;
     }
 
+    if version < 5 {
+        transaction
+            .execute(
+                "CREATE INDEX IF NOT EXISTS idx_favorites_media
+                 ON favorites(category, source, media_id)",
+                [],
+            )
+            .context("创建收藏媒体聚合索引失败")?;
+    }
+
     let exists = transaction
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM users WHERE username = ?1 COLLATE NOCASE)",
@@ -442,6 +452,90 @@ mod tests {
     use tempfile::tempdir;
 
     #[tokio::test]
+    async fn 收藏聚合索引升级保留昵称收藏评论与登录会话() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("v4.db");
+        let service = AuthService::for_tests(path.clone());
+        service.update_nickname(1, "保留昵称".into()).await.unwrap();
+        service
+            .set_favorite(
+                1,
+                crate::favorites::FavoriteCategory::CloudVideo,
+                "quark".into(),
+                "video-id".into(),
+                Some("保留收藏".into()),
+            )
+            .await
+            .unwrap();
+
+        let connection = open_connection(&path).unwrap();
+        connection
+            .execute(
+                "INSERT INTO comments(
+                   user_id, category, source, media_id, content, request_id, created_at
+                 ) VALUES (1, 'cloud_video', 'quark', 'video-id', '保留评论', 'migration-v5', 1)",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute_batch("DROP INDEX idx_favorites_media; PRAGMA user_version=4;")
+            .unwrap();
+        drop(connection);
+
+        initialize_database(&path, "yxb", "should-not-replace").unwrap();
+
+        assert_eq!(
+            service
+                .authenticate(TEST_SESSION_TOKEN.into())
+                .await
+                .unwrap()
+                .unwrap()
+                .nickname,
+            "保留昵称"
+        );
+        let favorites = service.list_favorites(1).await.unwrap();
+        assert_eq!(favorites.len(), 1);
+        assert_eq!(favorites[0].media_id, "video-id");
+        assert_eq!(favorites[0].title, "保留收藏");
+        assert!(
+            service
+                .login("yxb".into(), "test-password".into())
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let connection = open_connection(&path).unwrap();
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT content FROM comments WHERE request_id='migration-v5'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap(),
+            "保留评论"
+        );
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master
+                     WHERE type='index' AND name='idx_favorites_media'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            5
+        );
+    }
+
+    #[tokio::test]
     async fn 评论表升级保留收藏昵称与登录会话() {
         let root = tempdir().unwrap();
         let path = root.path().join("v3.db");
@@ -490,7 +584,7 @@ mod tests {
             connection
                 .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                 .unwrap(),
-            4
+            DATABASE_VERSION
         );
     }
 

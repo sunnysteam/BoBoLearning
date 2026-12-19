@@ -1,3 +1,4 @@
+import 'package:bobo_learning/ui/core/app_liquid_glass.dart';
 import 'package:bobo_learning/ui/core/app_theme.dart';
 import 'package:flutter/material.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
@@ -43,29 +44,13 @@ class SplitGlassHeader extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final glassSettings = LiquidGlassSettings(
-      glassColor: AppColors.paper.withValues(alpha: 0.12),
-      blur: 4,
-      thickness: 34,
-      chromaticAberration: 0.012,
-      lightIntensity: 0.92,
-      ambientStrength: 0.14,
-      ambientRim: 0.3,
-      fresnelStrength: 1.25,
-      refractiveIndex: 1.32,
-      saturation: 1.24,
-      glowIntensity: 1,
-      specularSharpness: GlassSpecularSharpness.sharp,
-      standardOpacityMultiplier: 0.55,
-      shadowElevation: 2,
-    );
     return GlassIsolationScope(
       isolated: true,
-      defaultQuality: GlassQuality.premium,
+      defaultQuality: AppLiquidGlass.quality,
       child: AdaptiveLiquidGlassLayer(
         key: Key(_keyName('液态玻璃标题组')),
-        settings: glassSettings,
-        quality: GlassQuality.premium,
+        settings: AppLiquidGlass.lightSettings,
+        quality: AppLiquidGlass.quality,
         blendAmount: 0,
         clipExpansion: const EdgeInsets.all(8),
         child: Row(

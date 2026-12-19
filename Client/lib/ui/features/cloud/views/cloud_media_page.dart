@@ -1,6 +1,7 @@
 import 'package:bobo_learning/domain/models/cloud_media_item.dart';
 import 'package:bobo_learning/domain/models/favorite_item.dart';
 import 'package:bobo_learning/ui/core/app_theme.dart';
+import 'package:bobo_learning/ui/core/media_engagement_summary.dart';
 import 'package:bobo_learning/ui/core/playful_backdrop.dart';
 import 'package:bobo_learning/ui/core/split_glass_header.dart';
 import 'package:bobo_learning/ui/features/cloud/services/cloud_video_item.dart';
@@ -142,15 +143,17 @@ class _CloudMediaPageState extends State<_CloudMediaPage> {
         ),
       ),
     );
+    if (mounted) await widget.viewModel.refresh(silent: true);
   }
 
-  Future<void> _openPhoto(int index) {
+  Future<void> _openPhoto(int index) async {
     final items = List<CloudMediaItem>.of(widget.viewModel.items);
-    return Navigator.of(context).push<void>(
+    await Navigator.of(context).push<void>(
       MaterialPageRoute<void>(
         builder: (_) => PhotoViewerPage(items: items, initialIndex: index),
       ),
     );
+    if (mounted) await widget.viewModel.refresh(silent: true);
   }
 
   @override
@@ -266,6 +269,11 @@ class _CloudMediaPageState extends State<_CloudMediaPage> {
                   video: createCloudVideoItem(item),
                   colorIndex: index,
                   onTap: () => _openVideo(index),
+                  info: MediaEngagementSummary(
+                    favoriteCount: item.favoriteCount,
+                    commentCount: item.commentCount,
+                    accent: widget.accent,
+                  ),
                 );
               }
               return _PhotoCard(
@@ -384,13 +392,14 @@ class _PhotoCard extends StatelessWidget {
                 ),
               ),
               Padding(
-                padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
-                child: Text(
-                  item.fileName,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: Theme.of(context).textTheme.titleSmall
-                      ?.copyWith(color: AppColors.ink, fontWeight: FontWeight.w700),
+                padding: const EdgeInsets.fromLTRB(12, 10, 12, 11),
+                child: SizedBox(
+                  height: 24,
+                  child: MediaEngagementSummary(
+                    favoriteCount: item.favoriteCount,
+                    commentCount: item.commentCount,
+                    accent: accent,
+                  ),
                 ),
               ),
             ],

@@ -280,17 +280,15 @@ class PlayerViewModel extends ChangeNotifier {
     }
 
     _initializationErrors.remove(index);
-    final initialization = controller.initialize().timeout(
-      initializationTimeout,
-      onTimeout: () {
-        throw TimeoutException('视频初始化超时', initializationTimeout);
-      },
-    );
+    final initialization = _initializeWithProgressTimeout(controller);
     _initializations[index] = initialization;
     try {
       await initialization;
       return controller;
     } on TimeoutException {
+      if (identical(_controllers[index], controller)) {
+        _controllers.remove(index)?.dispose();
+      }
       _initializationErrors[index] = '视频加载超时，请检查网络后重新加载';
       _notify();
       rethrow;
@@ -301,6 +299,52 @@ class PlayerViewModel extends ChangeNotifier {
     } finally {
       _initializations.remove(index);
     }
+  }
+
+  /// 超时只统计连续没有新媒体字节的时间。大视频即使总准备时长超过阈值，只要
+  /// 分片仍在抵达就继续等待；真正卡死时则及时释放底层控制器，避免晚到的初始化
+  /// 结果重新挂回已经离开的页面。
+  Future<void> _initializeWithProgressTimeout(PlaybackController controller) {
+    final completer = Completer<void>();
+    Timer? quietTimer;
+    var revision = controller.loadingProgressRevision;
+
+    void armQuietTimer() {
+      quietTimer?.cancel();
+      quietTimer = Timer(initializationTimeout, () {
+        if (!completer.isCompleted) {
+          completer.completeError(TimeoutException('视频初始化超时', initializationTimeout));
+        }
+      });
+    }
+
+    void handleControllerProgress() {
+      final nextRevision = controller.loadingProgressRevision;
+      if (nextRevision == revision) {
+        return;
+      }
+      revision = nextRevision;
+      armQuietTimer();
+    }
+
+    controller.addListener(handleControllerProgress);
+    armQuietTimer();
+    Future<void>.sync(controller.initialize).then(
+      (_) {
+        if (!completer.isCompleted) {
+          completer.complete();
+        }
+      },
+      onError: (Object error, StackTrace stackTrace) {
+        if (!completer.isCompleted) {
+          completer.completeError(error, stackTrace);
+        }
+      },
+    );
+    return completer.future.whenComplete(() {
+      quietTimer?.cancel();
+      controller.removeListener(handleControllerProgress);
+    });
   }
 
   Future<VideoItem> _resolveItem(int index) async {

@@ -33,14 +33,22 @@ import 'package:bobo_learning/ui/features/update/view_models/app_update_view_mod
 import 'package:bobo_learning/ui/features/update/views/app_update_prompt_host.dart';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 /// 菠萝乐园应用根节点，统一管理应用级依赖的生命周期。
 class BoBoLearningApp extends StatefulWidget {
-  const BoBoLearningApp({required this.config, this.httpClient, this.authSessionStore, super.key});
+  const BoBoLearningApp({
+    required this.config,
+    this.httpClient,
+    this.authSessionStore,
+    this.appUpdatePlatform,
+    super.key,
+  });
 
   final AppConfig config;
   final http.Client? httpClient;
   final AuthSessionStore? authSessionStore;
+  final AppUpdatePlatform? appUpdatePlatform;
 
   @override
   State<BoBoLearningApp> createState() => _BoBoLearningAppState();
@@ -115,7 +123,7 @@ class _BoBoLearningAppState extends State<BoBoLearningApp> with WidgetsBindingOb
         apiService: AppUpdateApiService(client: _httpClient, apiBaseUri: widget.config.apiBaseUri),
         config: widget.config,
       ),
-      platform: const MethodChannelAppUpdatePlatform(),
+      platform: widget.appUpdatePlatform ?? const MethodChannelAppUpdatePlatform(),
     );
     _appUpdateViewModel.start();
     unawaited(_authViewModel.initialize());
@@ -172,6 +180,12 @@ class _BoBoLearningAppState extends State<BoBoLearningApp> with WidgetsBindingOb
           debugShowCheckedModeBanner: false,
           title: '菠萝乐园',
           theme: AppTheme.light,
+          builder: (context, child) => GlassAccessibilityScope(
+            // 高对比模式不改变产品指定的玻璃材质；reduceMotion 留空，
+            // 继续从 MediaQuery 继承系统的“移除动画”设置。
+            reduceTransparency: false,
+            child: child!,
+          ),
           home: ListenableBuilder(
             listenable: _authViewModel,
             builder: (context, _) => switch (_authViewModel.state) {
@@ -180,7 +194,10 @@ class _BoBoLearningAppState extends State<BoBoLearningApp> with WidgetsBindingOb
               AuthState.signedIn => AppUpdatePromptHost(
                 viewModel: _appUpdateViewModel,
                 child: PortalPage(
-                  userCenterPageBuilder: (_) => UserCenterPage(viewModel: _authViewModel),
+                  userCenterPageBuilder: (_) => UserCenterPage(
+                    viewModel: _authViewModel,
+                    appUpdateViewModel: _appUpdateViewModel,
+                  ),
                   earlyLearningPageBuilder: (_) => HomePage(
                     showBackButton: true,
                     playbackControllerFactory: _playbackControllerFactory,

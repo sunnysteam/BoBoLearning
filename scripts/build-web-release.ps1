@@ -55,7 +55,7 @@ if (-not $SkipBuild) {
     Write-Host "正在构建 Flutter Web Release：$BuildTimestamp"
     Push-Location $script:ClientRoot
     try {
-        & $flutterCommand build web --release --base-href=/ --no-web-resources-cdn "--dart-define=API_BASE_URL=$ApiBaseUrl"
+        & $flutterCommand build web --release --wasm --base-href=/ --no-web-resources-cdn "--dart-define=API_BASE_URL=$ApiBaseUrl"
         if ($LASTEXITCODE -ne 0) {
             throw "Flutter Web Release 构建失败，退出码：$LASTEXITCODE"
         }

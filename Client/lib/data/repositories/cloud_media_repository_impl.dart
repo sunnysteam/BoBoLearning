@@ -29,6 +29,8 @@ class CloudMediaRepositoryImpl implements CloudMediaRepository, CloudDirectLease
             kind: model.kind,
             sizeBytes: model.sizeBytes,
             modifiedAt: model.modifiedAt,
+            favoriteCount: model.favoriteCount,
+            commentCount: model.commentCount,
             thumbnailUri: config.resolveResource(model.thumbnailUrl),
             contentUri: config.resolveResource(model.contentUrl),
             directContentUri: config.resolveResource(model.directContentUrl),

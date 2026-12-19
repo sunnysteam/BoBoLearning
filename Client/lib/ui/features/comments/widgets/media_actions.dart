@@ -1,4 +1,5 @@
 import 'package:bobo_learning/domain/models/favorite_item.dart';
+import 'package:bobo_learning/ui/core/app_liquid_glass.dart';
 import 'package:bobo_learning/ui/features/comments/view_models/comments_view_model.dart';
 import 'package:bobo_learning/ui/features/comments/widgets/comment_drawer.dart';
 import 'package:bobo_learning/ui/features/comments/widgets/comments_scope.dart';
@@ -21,16 +22,16 @@ class MediaActions extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final comments = CommentsScope.maybeOf(context);
-    return Column(
+    final showComments = comments != null;
+    Widget actions() => Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        FavoriteToggleButton(item: item, stableBackdrop: stableBackdrop),
-        if (comments != null) ...[
+        FavoriteToggleButton(item: item),
+        if (showComments) ...[
           const SizedBox(height: 12),
           CommentButton(
             key: ValueKey(item.ref),
             thread: comments.thread(item.ref),
-            stableBackdrop: stableBackdrop,
             onPressed: () async {
               Future<void> present() =>
                   showCommentDrawer(context, thread: comments.thread(item.ref), title: item.title);
@@ -44,19 +45,27 @@ class MediaActions extends StatelessWidget {
         ],
       ],
     );
+    final quality = stableBackdrop ? AppLiquidGlass.videoQuality : AppLiquidGlass.quality;
+    final settings = stableBackdrop ? AppLiquidGlass.videoSettings : AppLiquidGlass.darkSettings;
+    return GlassIsolationScope(
+      isolated: true,
+      defaultQuality: quality,
+      child: AppStableLiquidGlassLayer(
+        layerKey: const Key('详情操作液态玻璃组'),
+        settings: settings,
+        quality: quality,
+        blendAmount: 0,
+        clipExpansion: const EdgeInsets.all(6),
+        child: actions(),
+      ),
+    );
   }
 }
 
 class CommentButton extends StatefulWidget {
-  const CommentButton({
-    required this.thread,
-    required this.onPressed,
-    this.stableBackdrop = false,
-    super.key,
-  });
+  const CommentButton({required this.thread, required this.onPressed, super.key});
   final CommentThread thread;
   final Future<void> Function() onPressed;
-  final bool stableBackdrop;
   @override
   State<CommentButton> createState() => _CommentButtonState();
 }
@@ -83,7 +92,6 @@ class _CommentButtonState extends State<CommentButton> {
 
   @override
   Widget build(BuildContext context) {
-    final quality = widget.stableBackdrop ? GlassQuality.standard : GlassQuality.premium;
     const foregroundColor = Colors.white;
     return ListenableBuilder(
       listenable: widget.thread,
@@ -96,38 +104,22 @@ class _CommentButtonState extends State<CommentButton> {
         return Stack(
           clipBehavior: Clip.none,
           children: [
-            GlassIsolationScope(
-              isolated: true,
-              defaultQuality: quality,
-              child: AdaptiveLiquidGlassLayer(
-                quality: quality,
-                settings: LiquidGlassSettings(
-                  glassColor: Colors.white.withValues(alpha: .10),
-                  blur: 5,
-                  thickness: 30,
-                  lightIntensity: .9,
-                  ambientRim: .32,
-                  refractiveIndex: 1.31,
-                  standardOpacityMultiplier: .62,
+            GlassContainer(
+              key: const Key('评论玻璃容器'),
+              width: 56,
+              height: 56,
+              shape: const LiquidOval(),
+              clipBehavior: Clip.antiAlias,
+              child: IconButton(
+                key: const Key('详情评论按钮'),
+                tooltip: count == null ? '查看评论' : '查看评论，共 $count 条（含回复）',
+                onPressed: _open,
+                style: IconButton.styleFrom(
+                  minimumSize: const Size.square(56),
+                  foregroundColor: foregroundColor,
+                  overlayColor: Colors.white.withValues(alpha: .16),
                 ),
-                child: GlassContainer(
-                  key: const Key('评论玻璃容器'),
-                  width: 56,
-                  height: 56,
-                  shape: const LiquidOval(),
-                  clipBehavior: Clip.antiAlias,
-                  child: IconButton(
-                    key: const Key('详情评论按钮'),
-                    tooltip: count == null ? '查看评论' : '查看评论，共 $count 条（含回复）',
-                    onPressed: _open,
-                    style: IconButton.styleFrom(
-                      minimumSize: const Size.square(56),
-                      foregroundColor: foregroundColor,
-                      overlayColor: Colors.white.withValues(alpha: .16),
-                    ),
-                    icon: Icon(Icons.chat_bubble_outline_rounded, size: iconSize),
-                  ),
-                ),
+                icon: Icon(Icons.chat_bubble_outline_rounded, size: iconSize),
               ),
             ),
             if (hasComments)

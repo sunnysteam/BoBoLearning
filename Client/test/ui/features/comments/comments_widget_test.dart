@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:bobo_learning/domain/models/cloud_media_item.dart';
+import 'package:bobo_learning/ui/core/app_liquid_glass.dart';
 import 'package:bobo_learning/ui/core/app_theme.dart';
 import 'package:bobo_learning/ui/features/cloud/views/photo_viewer_page.dart';
 import 'package:bobo_learning/ui/features/comments/widgets/comment_drawer.dart';
@@ -12,6 +13,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 import '../../../support/comments_harness.dart';
 import '../../../support/favorites_harness.dart';
@@ -145,6 +147,17 @@ void main() {
       expect(comment.top, greaterThan(star.bottom));
       expect(comment.center.dx, star.center.dx);
       expect(find.byKey(const Key('评论玻璃容器')), findsOneWidget);
+      final glassLayers = tester.widgetList<AdaptiveLiquidGlassLayer>(
+        find.byType(AdaptiveLiquidGlassLayer),
+      );
+      // 顶栏一层、收藏与评论共用一层；视频固定使用不捕获动态纹理的稳定着色器。
+      expect(glassLayers.length, 2);
+      expect(glassLayers.every((layer) => layer.quality == AppLiquidGlass.videoQuality), isTrue);
+      expect(
+        glassLayers.every((layer) => identical(layer.settings, AppLiquidGlass.videoSettings)),
+        isTrue,
+      );
+      expect(find.byKey(const Key('详情操作液态玻璃组')), findsOneWidget);
       final icon = tester.getRect(find.byIcon(Icons.chat_bubble_outline_rounded));
       expect(find.byKey(const Key('评论数量角标')), findsNothing);
       expect(icon.size, const Size.square(26));
@@ -201,7 +214,6 @@ void main() {
             body: Center(
               child: CommentButton(
                 thread: h.model.thread(commentRef),
-                stableBackdrop: true,
                 onPressed: () async => opened++,
               ),
             ),
@@ -433,6 +445,18 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    tester.widget<GestureDetector>(find.byKey(const Key('照片手势-1'))).onTap!.call();
+    await tester.pump();
+    await tester.pumpAndSettle();
+    expect(tester.widget<AnimatedOpacity>(find.byKey(const Key('详情悬浮操作显隐'))).opacity, 0);
+    expect(tester.widget<IgnorePointer>(find.byKey(const Key('详情悬浮操作命中控制'))).ignoring, isTrue);
+    expect(find.byKey(const Key('照片序号')).hitTestable(), findsNothing);
+    expect(find.byKey(const Key('详情评论按钮')).hitTestable(), findsNothing);
+    tester.widget<GestureDetector>(find.byKey(const Key('照片手势-1'))).onTap!.call();
+    await tester.pump();
+    await tester.pumpAndSettle();
+    expect(tester.widget<AnimatedOpacity>(find.byKey(const Key('详情悬浮操作显隐'))).opacity, 1);
+    expect(tester.widget<IgnorePointer>(find.byKey(const Key('详情悬浮操作命中控制'))).ignoring, isFalse);
     await tester.drag(find.byKey(const Key('横向照片列表')), const Offset(-650, 0));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('详情评论按钮')));

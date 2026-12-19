@@ -1,5 +1,6 @@
 import 'dart:ui' as ui;
 
+import 'package:bobo_learning/ui/core/app_liquid_glass.dart';
 import 'package:flutter/material.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
@@ -36,6 +37,36 @@ class ViewerChrome extends StatelessWidget {
         ),
         child: child,
       ),
+    ),
+  );
+}
+
+/// 与详情页顶栏共用显隐节奏，但不额外绘制上下渐变。
+///
+/// 适用于悬浮在画面右侧的收藏、评论等操作；隐藏后同时停止命中测试。
+class ViewerControlVisibility extends StatelessWidget {
+  const ViewerControlVisibility({
+    required this.visible,
+    required this.child,
+    this.animate = true,
+    super.key,
+  });
+
+  final bool visible;
+  final bool animate;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => IgnorePointer(
+    key: const Key('详情悬浮操作命中控制'),
+    ignoring: !visible,
+    child: AnimatedOpacity(
+      key: const Key('详情悬浮操作显隐'),
+      opacity: visible ? 1 : 0,
+      duration: !animate || MediaQuery.disableAnimationsOf(context)
+          ? Duration.zero
+          : const Duration(milliseconds: 200),
+      child: child,
     ),
   );
 }
@@ -103,31 +134,13 @@ class ViewerGlassTopBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // 全屏视频背后是持续刷新的原生纹理。标准质量路径仍保留玻璃色、
-    // 高光和描边，但不捕获整层动态纹理，可避免部分 Android GPU
-    // 在全屏尺寸切换后出现旧纹理重影或整块白色回退画面。
-    final quality = stableBackdrop ? GlassQuality.standard : GlassQuality.premium;
-    final settings = LiquidGlassSettings(
-      glassColor: Colors.white.withValues(alpha: 0.08),
-      blur: 5,
-      thickness: 30,
-      chromaticAberration: 0.012,
-      lightIntensity: 0.9,
-      ambientStrength: 0.16,
-      ambientRim: 0.32,
-      fresnelStrength: 1.2,
-      refractiveIndex: 1.31,
-      saturation: 1.18,
-      glowIntensity: 0.9,
-      specularSharpness: GlassSpecularSharpness.sharp,
-      standardOpacityMultiplier: 0.62,
-      shadowElevation: 2,
-    );
+    final quality = stableBackdrop ? AppLiquidGlass.videoQuality : AppLiquidGlass.quality;
+    final settings = stableBackdrop ? AppLiquidGlass.videoSettings : AppLiquidGlass.darkSettings;
     return GlassIsolationScope(
       isolated: true,
       defaultQuality: quality,
-      child: AdaptiveLiquidGlassLayer(
-        key: Key('$keyPrefix顶部液态玻璃组'),
+      child: AppStableLiquidGlassLayer(
+        layerKey: Key('$keyPrefix顶部液态玻璃组'),
         settings: settings,
         quality: quality,
         blendAmount: 0,

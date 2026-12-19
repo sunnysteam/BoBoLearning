@@ -123,9 +123,20 @@ docker compose up -d --no-build service
 docker compose logs --follow service
 ```
 
+## 网盘视频和相册的排序
+
+百度和夸克都可以直接上传手机和微信文件。服务端将能识别的文件名统一成 `VID_年月日_时分秒` 或 `IMG_年月日_时分秒` 格式，保留毫秒、序号和扩展名。现有客户端按展示名倒序排列，同一列表里较新的内容排在前面。
+
+| 网盘原名 | 客户端详情展示名 |
+| --- | --- |
+| `video_1797669857822.mp4` | `VID_20261219_164417_822.mp4` |
+| `微信图片_20261219170929_466_53.jpg` | `IMG_20261219_170929_466_53.jpg` |
+
+微信文件名中的 13 位毫秒时间戳按北京时间换算，已有的年月日时分秒直接使用。这个时间可能是微信保存时间。服务端不下载媒体读取拍摄时间，也不修改网盘文件。无法识别时间的文件保留原名，仍按名称排序。
+
 ## 百度网盘直连
 
-百度网盘中的目标目录是“我的网盘”下的 `菠萝乐园`，开放 API 路径必须写成 `/菠萝乐园`，不能包含界面上的“我的网盘”。首版只读取这一层的直接子文件：视频进入“菠萝视频”，图片进入“菠萝相册”，两边都按原始文件名倒序展示。
+百度网盘中的目标目录是“我的网盘”下的 `菠萝乐园`，开放 API 路径必须写成 `/菠萝乐园`，不能包含界面上的“我的网盘”。只读取这一层的直接子文件，视频进入“菠萝视频”，图片进入“菠萝相册”。
 
 相册大图沿用打开时的文件顺序：手机左滑下一张、右滑上一张，桌面宽度达到 1024px 时显示左右按钮，也支持左右方向键；照片上下滑不切换，视频仍保留上下滑。双击或双指可放大照片，放大后拖动查看细节、还原后恢复左右翻页。详情页先显示缩略图，再渐入清晰原图；等待超过 8 秒提示慢网络，超过 30 秒显示失败并允许重试。当前原图就绪后只预取下一张，不批量下载整本相册。
 
@@ -156,7 +167,7 @@ Service 将不含令牌的最终 CDN 地址缓存 300 秒，避免每个 Range �
 
 ### 夸克网盘（Cookie 首次录入）
 
-夸克与百度共用现有 `/api/v1/cloud/*` 客户端契约，但同一时间只能启用一个来源。图片继续由 Service 代理；Android 视频领取短效最小租约后通过本机回环代理按 4 MiB 固定 Range 直连夸克，Web 视频则优先经 Cloudflare Worker 边缘中转并保留 Service 回退。Worker 会把浏览器开放式或超大单段 Range 收窄为最大 4 MiB，避免单个长连接和相邻预加载长期争抢带宽，媒体字节不经过 134。Service 回退链路仍支持 4 MiB、3 路并发分片预取。对部分华为手机录制的 MP4，Service 会识别并裁掉 `mdat` 之后追加的 `debugVideoInfo` 私有数据，同时重写 `Content-Length` 和单段 `Range` 响应，避免 Android Media3 把可播视频误判为容器损坏。
+夸克与百度共用现有 `/api/v1/cloud/*` 客户端契约，但同一时间只能启用一个来源。图片继续由 Service 代理；Android 视频领取短效最小租约后通过本机回环代理按 4 MiB 固定 Range 直连夸克，Web 视频则优先经 Cloudflare Worker 边缘中转并保留 Service 回退。Worker 会把浏览器开放式、有限或后缀单段 Range 同时限制在服务端探测的有效视频长度与最大 4 MiB 内，完整校验单片后再响应，临时断流对同一 Range 自动重试；媒体字节不经过 134。Service 回退链路仍支持 4 MiB、3 路并发分片预取。对部分华为手机录制的 MP4，Service 会识别 `mdat` 之后追加的 `debugVideoInfo` 私有数据，Android 本机代理、Web Worker 与 Service 回退链路都只在播放响应中隐藏该尾部并重写长度，原网盘文件不会被修改或截断。
 
 1. 登录夸克网盘网页版，打开浏览器开发者工具，在 Network 中选择任意已登录的网盘请求，复制 Request Headers 里的完整 `Cookie` 值。
 2. 创建 `Service/quark-auth/cookie.txt`，把完整 Cookie 粘贴为单独一行；不要粘贴到 `.env`、源码或聊天记录。Linux 部署需确保授权目录和文件可由容器用户 `10001:10001` 写入。
@@ -285,7 +296,7 @@ docker compose up -d
 docker compose exec service ffmpeg -version
 ```
 
-`build-web-release.ps1` 会为本次 Web 构建生成统一的 14 位时间戳：启动入口使用 `flutter_bootstrap.js?v=时间戳`，主程序则真正重命名为 `main.时间戳.dart.js`，同时清理 Flutter Service Worker 中可能存在的固定名引用。Flutter 的字体、资源清单、图片与着色器同步复制到 `build-assets/时间戳/assets/`，启动配置通过 `assetBase` 指向该版本目录，避免新主程序复用旧图标字体子集；原 `assets/` 保留供独立下载页使用。这样每次发布的主程序和静态资源 URL 都独立，浏览器不会误用上一个版本。CanvasKit 等 Flutter 渲染资源随站点同源发布，不依赖国内网络不稳定的 `www.gstatic.com`。Docker 镜像构建也会执行同一套版本化逻辑；如需可复现构建，可通过 `WEB_BUILD_TIMESTAMP` 构建参数显式指定时间戳。
+`build-web-release.ps1` 默认使用 WebAssembly 构建并保留 JavaScript 回退，会为本次 Web 构建生成统一的 14 位时间戳：启动入口使用 `flutter_bootstrap.js?v=时间戳`，Wasm、支持运行时与回退主程序分别重命名为 `main.时间戳.dart.wasm`、`main.时间戳.dart.mjs` 和 `main.时间戳.dart.js`，同时清理 Flutter Service Worker 中可能存在的固定名引用。Flutter 的字体、资源清单、图片与着色器同步复制到 `build-assets/时间戳/assets/`，启动配置通过 `assetBase` 指向该版本目录，避免新主程序复用旧图标字体子集；原 `assets/` 保留供独立下载页使用。这样每次发布的主程序和静态资源 URL 都独立，浏览器不会误用上一个版本。CanvasKit、skwasm 等 Flutter 渲染资源随站点同源发布，不依赖国内网络不稳定的 `www.gstatic.com`。Client Nginx 为 Flutter 页面发送 COOP/COEP 响应头，并分别以 `application/wasm` 和 `application/javascript` 提供 `.wasm`、`.mjs` 文件，使支持 WasmGC 的 Chromium 浏览器启用 skwasm 多线程渲染；不支持的浏览器自动使用 JavaScript/CanvasKit 回退。Docker 镜像构建也会执行同一套版本化逻辑；如需可复现构建，可通过 `WEB_BUILD_TIMESTAMP` 构建参数显式指定时间戳。
 
 接口快速检查：
 

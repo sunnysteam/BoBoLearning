@@ -60,6 +60,7 @@ pub enum CloudContentResponse {
 pub struct CloudEdgeLease {
     pub url: Url,
     pub puus: String,
+    pub playable_size: u64,
 }
 
 /// Android 客户端直连租约，不进入 Web 或边缘节点响应。
@@ -251,6 +252,7 @@ impl CloudSource {
                     Some(CloudEdgeLease {
                         url: lease.url,
                         puus: lease.puus,
+                        playable_size: lease.playable_size,
                     })
                 })
                 .map_err(CloudSourceError::Quark),

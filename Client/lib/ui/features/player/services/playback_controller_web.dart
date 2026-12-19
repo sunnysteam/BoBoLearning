@@ -3,6 +3,7 @@ import 'dart:js_interop';
 import 'dart:ui_web' as ui_web;
 
 import 'package:bobo_learning/ui/features/player/services/playback_contract.dart';
+import 'package:bobo_learning/ui/features/player/services/playback_source_fallback.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:web/web.dart' as web;
@@ -29,19 +30,31 @@ PlaybackController createPlatformPlaybackController(
   Uri? fallbackStreamUri,
   Map<String, String> fallbackHttpHeaders = const <String, String>{},
 }) {
-  return NativeWebPlaybackController(streamUri, hlsUri: hlsUri);
+  return NativeWebPlaybackController(
+    streamUri,
+    hlsUri: hlsUri,
+    fallbackStreamUri: hlsUri == null ? fallbackStreamUri : null,
+  );
 }
 
 /// 可精细控制预加载和缓冲事件的 Web 原生播放器。
 class NativeWebPlaybackController extends PlaybackController {
-  NativeWebPlaybackController(this._streamUri, {this._hlsUri}) : _id = _nextId++ {
+  NativeWebPlaybackController(Uri streamUri, {Uri? hlsUri, Uri? fallbackStreamUri})
+    : _sourceFallback = PlaybackSourceFallback(
+        primaryUri: streamUri,
+        fallbackUri: hlsUri == null ? fallbackStreamUri : null,
+      ),
+      _hlsUri = hlsUri,
+      _id = _nextId++ {
     _ensureViewFactoryRegistered();
     _elements[_id] = _videoElement;
     _videoElement
       ..autoplay = false
       ..controls = false
       ..playsInline = true
-      ..preload = 'auto'
+      // 上下相邻页只创建播放器，不提前下载大段视频；当前页调用 play 后浏览器
+      // 会立即提升媒体请求优先级，避免三个 4 MiB 分片流同时争抢带宽。
+      ..preload = 'none'
       ..disablePictureInPicture = true;
     _videoElement.setAttribute('controlsList', 'nodownload noremoteplayback noplaybackrate');
     _videoElement.setAttribute('disableRemotePlayback', 'true');
@@ -56,12 +69,15 @@ class NativeWebPlaybackController extends PlaybackController {
   }
 
   static const String _viewType = 'bobo-learning-native-video';
+  static const Duration _initialPlaybackFallbackTimeout = Duration(seconds: 8);
+  static const Duration _stallQuietTimeout = Duration(seconds: 20);
+  static const int _maxRecoveryAttempts = 2;
   static final Map<int, web.HTMLVideoElement> _elements = {};
   static int _nextId = 1;
   static bool _viewFactoryRegistered = false;
   static web.HTMLDivElement? _preloadHost;
 
-  final Uri _streamUri;
+  final PlaybackSourceFallback _sourceFallback;
   final Uri? _hlsUri;
   final int _id;
   final web.HTMLVideoElement _videoElement = web.HTMLVideoElement();
@@ -77,7 +93,17 @@ class NativeWebPlaybackController extends PlaybackController {
   bool _isCompleted = false;
   bool _playRequested = false;
   bool _disposed = false;
+  bool _recovering = false;
   String? _errorMessage;
+  Timer? _stallTimer;
+  Timer? _initialPlaybackTimer;
+  DateTime _lastProgressAt = DateTime.now();
+  double _lastObservedPosition = -1;
+  double _lastObservedBufferedEnd = -1;
+  double? _pendingResumePosition;
+  int _loadingProgressRevision = 0;
+  int _recoveryAttempts = 0;
+  int _sourceGeneration = 0;
 
   static void _ensureViewFactoryRegistered() {
     if (_viewFactoryRegistered) {
@@ -124,6 +150,9 @@ class NativeWebPlaybackController extends PlaybackController {
       errorMessage: _errorMessage,
     );
   }
+
+  @override
+  int get loadingProgressRevision => _loadingProgressRevision;
 
   @override
   Widget buildVideo() {
@@ -181,7 +210,7 @@ class NativeWebPlaybackController extends PlaybackController {
       hls.attachMedia(_videoElement);
       return;
     }
-    _videoElement.src = _streamUri.toString();
+    _videoElement.src = _sourceFallback.activeUri.toString();
     _videoElement.load();
   }
 
@@ -208,23 +237,29 @@ class NativeWebPlaybackController extends PlaybackController {
         // 页面暂未挂载时仍允许浏览器尝试在离屏预加载容器内播放。
       },
     );
+    if (!_playRequested) {
+      _recoveryAttempts = 0;
+    }
     _playRequested = true;
     _isCompleted = false;
+    _errorMessage = null;
     _setBuffering(true);
     final playingCompleter = Completer<void>();
     _playingCompleter = playingCompleter;
+    _lastProgressAt = DateTime.now();
+    _armInitialPlaybackFallback();
+    _armStallWatchdog();
+    unawaited(_beginBrowserPlay(_sourceGeneration));
     try {
-      await _videoElement.play().toDart;
-      if (_isPlaying && !playingCompleter.isCompleted) {
-        playingCompleter.complete();
-      }
       await playingCompleter.future;
     } on Object catch (error) {
       _playRequested = false;
       _isPlaying = false;
       _isBuffering = false;
+      _initialPlaybackTimer?.cancel();
+      _stallTimer?.cancel();
       if (!_isAutoPlayRestriction(error)) {
-        _errorMessage = '视频播放失败，请重新加载后再试';
+        _errorMessage ??= '视频播放失败，请重新加载后再试';
       }
       _notify();
       rethrow;
@@ -241,6 +276,8 @@ class NativeWebPlaybackController extends PlaybackController {
       return;
     }
     _playRequested = false;
+    _initialPlaybackTimer?.cancel();
+    _stallTimer?.cancel();
     _videoElement.pause();
     _isPlaying = false;
     _isBuffering = false;
@@ -270,7 +307,11 @@ class NativeWebPlaybackController extends PlaybackController {
   }
 
   void _attachListeners() {
-    _listen('loadedmetadata', (_) => _markInitialized());
+    _listen('loadedmetadata', (_) {
+      _markInitialized();
+      _restorePendingPosition();
+      _recordLoadingProgress(force: true);
+    });
     _listen('durationchange', (_) {
       if (_videoElement.readyState >= web.HTMLMediaElement.HAVE_METADATA) {
         _markInitialized();
@@ -278,8 +319,14 @@ class NativeWebPlaybackController extends PlaybackController {
         _notify();
       }
     });
-    _listen('loadeddata', (_) => _setBuffering(false));
-    _listen('canplay', (_) => _setBuffering(false));
+    _listen('loadeddata', (_) {
+      _recordLoadingProgress(force: true);
+      _setBuffering(false);
+    });
+    _listen('canplay', (_) {
+      _recordLoadingProgress(force: true);
+      _setBuffering(false);
+    });
     _listen('play', (_) {
       _playRequested = true;
       _isPlaying = true;
@@ -288,6 +335,10 @@ class NativeWebPlaybackController extends PlaybackController {
     });
     _listen('playing', (_) {
       _isPlaying = true;
+      _recoveryAttempts = 0;
+      _recordLoadingProgress(force: true);
+      _initialPlaybackTimer?.cancel();
+      _stallTimer?.cancel();
       final playingCompleter = _playingCompleter;
       if (playingCompleter != null && !playingCompleter.isCompleted) {
         playingCompleter.complete();
@@ -297,6 +348,7 @@ class NativeWebPlaybackController extends PlaybackController {
     _listen('waiting', (_) {
       if (_playRequested && !_isAtOrNearPlaybackEnd) {
         _setBuffering(true);
+        _armStallWatchdog();
       }
     });
     _listen('stalled', (_) {
@@ -306,11 +358,15 @@ class NativeWebPlaybackController extends PlaybackController {
           !_isAtOrNearPlaybackEnd &&
           _videoElement.readyState < web.HTMLMediaElement.HAVE_FUTURE_DATA) {
         _setBuffering(true);
+        _armStallWatchdog();
       }
     });
     _listen('pause', (_) {
       if (!_videoElement.ended) {
         _isPlaying = false;
+        if (!_playRequested) {
+          _stallTimer?.cancel();
+        }
         _notify();
       }
     });
@@ -319,6 +375,8 @@ class NativeWebPlaybackController extends PlaybackController {
       _isPlaying = false;
       _isBuffering = false;
       _isCompleted = true;
+      _initialPlaybackTimer?.cancel();
+      _stallTimer?.cancel();
       _notify();
     });
     _listen('timeupdate', (_) => _handlePlaybackProgress());
@@ -326,9 +384,13 @@ class NativeWebPlaybackController extends PlaybackController {
     _listen('seeking', (_) {
       if (_playRequested) {
         _setBuffering(true);
+        _armStallWatchdog();
       }
     });
-    _listen('seeked', (_) => _setBuffering(false));
+    _listen('seeked', (_) {
+      _recordLoadingProgress(force: true);
+      _setBuffering(false);
+    });
     _listen('error', (_) => _handleMediaError());
   }
 
@@ -383,6 +445,7 @@ class NativeWebPlaybackController extends PlaybackController {
     if (_isAtOrNearPlaybackEnd) {
       _isBuffering = false;
     }
+    _recordLoadingProgress();
     // timeupdate 同时驱动进度条，因此即使缓冲状态没有变化也要通知界面。
     _notify();
   }
@@ -392,6 +455,16 @@ class NativeWebPlaybackController extends PlaybackController {
       return;
     }
     final mediaError = _videoElement.error;
+    // Chromium 会把跨源媒体被拦截、重定向响应不可用等问题上报为
+    // MEDIA_ERR_SRC_NOT_SUPPORTED。主地址尚有同源回退时先切源，再决定是否向用户
+    // 展示格式错误；已经切过源后的网络错误仍沿用原有恢复次数。
+    if (!_recovering &&
+        _playRequested &&
+        (_sourceFallback.canActivateFallback ||
+            mediaError?.code == web.MediaError.MEDIA_ERR_NETWORK)) {
+      unawaited(_recoverFromStall());
+      return;
+    }
     _errorMessage = switch (mediaError?.code) {
       web.MediaError.MEDIA_ERR_ABORTED => '视频加载已取消，请重新加载后再试',
       web.MediaError.MEDIA_ERR_NETWORK => '视频连接中断，请检查网络后重新加载',
@@ -402,9 +475,195 @@ class NativeWebPlaybackController extends PlaybackController {
     _playRequested = false;
     _isPlaying = false;
     _isBuffering = false;
+    _initialPlaybackTimer?.cancel();
     final playingCompleter = _playingCompleter;
     if (playingCompleter != null && !playingCompleter.isCompleted) {
       playingCompleter.completeError(StateError(_errorMessage!));
+    }
+    _notify();
+  }
+
+  Future<void> _beginBrowserPlay(int generation) async {
+    try {
+      await _videoElement.play().toDart;
+      if (_disposed || generation != _sourceGeneration) {
+        return;
+      }
+      if (_isPlaying) {
+        final completer = _playingCompleter;
+        if (completer != null && !completer.isCompleted) {
+          completer.complete();
+        }
+      }
+    } on Object catch (error, stackTrace) {
+      if (_disposed || generation != _sourceGeneration) {
+        return;
+      }
+      if (_isAutoPlayRestriction(error)) {
+        _playRequested = false;
+        _initialPlaybackTimer?.cancel();
+        _stallTimer?.cancel();
+        final completer = _playingCompleter;
+        if (completer != null && !completer.isCompleted) {
+          completer.completeError(error, stackTrace);
+        }
+        return;
+      }
+      await _recoverFromStall();
+    }
+  }
+
+  void _recordLoadingProgress({bool force = false}) {
+    if (_disposed) {
+      return;
+    }
+    final position = _videoElement.currentTime;
+    var bufferedEnd = 0.0;
+    final buffered = _videoElement.buffered;
+    for (var index = 0; index < buffered.length; index += 1) {
+      try {
+        bufferedEnd = bufferedEnd < buffered.end(index) ? buffered.end(index) : bufferedEnd;
+      } on Object {
+        // 浏览器在 SourceBuffer 切换时可能让刚读取的索引失效，下一次事件继续观察。
+      }
+    }
+    final advanced =
+        force ||
+        (position.isFinite && position > _lastObservedPosition + 0.05) ||
+        (bufferedEnd.isFinite && bufferedEnd > _lastObservedBufferedEnd + 0.05);
+    if (!advanced) {
+      return;
+    }
+    if (position.isFinite) {
+      _lastObservedPosition = position;
+    }
+    if (bufferedEnd.isFinite) {
+      _lastObservedBufferedEnd = bufferedEnd;
+    }
+    _lastProgressAt = DateTime.now();
+    _loadingProgressRevision += 1;
+    if (_playRequested && _isBuffering) {
+      _armStallWatchdog();
+    }
+  }
+
+  void _armStallWatchdog() {
+    if (_disposed || !_playRequested || _isCompleted) {
+      return;
+    }
+    _stallTimer?.cancel();
+    _stallTimer = Timer(_stallQuietTimeout, () {
+      if (_disposed || !_playRequested || _isCompleted) {
+        return;
+      }
+      final quietFor = DateTime.now().difference(_lastProgressAt);
+      if (quietFor < _stallQuietTimeout) {
+        _armStallWatchdog();
+        return;
+      }
+      unawaited(_recoverFromStall());
+    });
+  }
+
+  /// 边缘分片对尾部索引 MP4 可能持续顺序扫描，网络虽一直有字节抵达，播放器却
+  /// 始终无法进入 playing。首播八秒仍未开始时直接切换同源代理，避免下载数百 MB
+  /// 后才暴露为“无限加载”。
+  void _armInitialPlaybackFallback() {
+    _initialPlaybackTimer?.cancel();
+    if (_disposed || !_playRequested || !_sourceFallback.canActivateFallback) {
+      return;
+    }
+    _initialPlaybackTimer = Timer(_initialPlaybackFallbackTimeout, () {
+      // play 事件在浏览器真正取得可播放数据前就会派发，不能用 _isPlaying 判断首帧。
+      final hasPlayableData =
+          !_videoElement.paused &&
+          _videoElement.readyState >= web.HTMLMediaElement.HAVE_FUTURE_DATA;
+      if (_disposed || !_playRequested || hasPlayableData || !_sourceFallback.canActivateFallback) {
+        return;
+      }
+      unawaited(_recoverFromStall());
+    });
+  }
+
+  Future<void> _recoverFromStall() async {
+    if (_disposed || !_playRequested || _recovering || _isCompleted) {
+      return;
+    }
+    final switchingToFallback = _sourceFallback.canActivateFallback;
+    if (!switchingToFallback && _recoveryAttempts >= _maxRecoveryAttempts) {
+      _failPlayback('视频连接中断，请检查网络后重新加载');
+      return;
+    }
+    _recovering = true;
+    if (switchingToFallback) {
+      _sourceFallback.activateFallback();
+      _recoveryAttempts = 0;
+    } else {
+      _recoveryAttempts += 1;
+    }
+    _initialPlaybackTimer?.cancel();
+    _stallTimer?.cancel();
+    final position = _videoElement.currentTime;
+    _pendingResumePosition = position.isFinite && position > 0 ? position : null;
+    _sourceGeneration += 1;
+    final generation = _sourceGeneration;
+    _isPlaying = false;
+    _isBuffering = true;
+    _errorMessage = null;
+    _lastObservedPosition = -1;
+    _lastObservedBufferedEnd = -1;
+    _lastProgressAt = DateTime.now();
+    _notify();
+    try {
+      _hls?.destroy();
+      _hls = null;
+      _videoElement.pause();
+      _videoElement.removeAttribute('src');
+      _videoElement.load();
+      _assignSource();
+    } on Object {
+      _recovering = false;
+      if (_recoveryAttempts >= _maxRecoveryAttempts) {
+        _failPlayback('视频连接中断，请检查网络后重新加载');
+      } else {
+        _armStallWatchdog();
+      }
+      return;
+    }
+    _recovering = false;
+    _armInitialPlaybackFallback();
+    _armStallWatchdog();
+    unawaited(_beginBrowserPlay(generation));
+  }
+
+  void _restorePendingPosition() {
+    final position = _pendingResumePosition;
+    if (position == null || !position.isFinite) {
+      return;
+    }
+    final duration = _videoElement.duration;
+    final maxPosition = duration.isFinite && duration > 0 ? duration - 0.1 : position;
+    try {
+      _videoElement.currentTime = position.clamp(0, maxPosition < 0 ? 0 : maxPosition).toDouble();
+      _pendingResumePosition = null;
+    } on Object {
+      // metadata 刚就绪但尚不可定位时保留目标，后续 loadedmetadata/progress 再恢复。
+    }
+  }
+
+  void _failPlayback(String message) {
+    if (_disposed) {
+      return;
+    }
+    _stallTimer?.cancel();
+    _initialPlaybackTimer?.cancel();
+    _errorMessage = message;
+    _playRequested = false;
+    _isPlaying = false;
+    _isBuffering = false;
+    final completer = _playingCompleter;
+    if (completer != null && !completer.isCompleted) {
+      completer.completeError(StateError(message));
     }
     _notify();
   }
@@ -435,6 +694,8 @@ class NativeWebPlaybackController extends PlaybackController {
       return;
     }
     _disposed = true;
+    _initialPlaybackTimer?.cancel();
+    _stallTimer?.cancel();
     final playingCompleter = _playingCompleter;
     if (playingCompleter != null && !playingCompleter.isCompleted) {
       playingCompleter.completeError(StateError('播放器已释放，播放请求已取消'));

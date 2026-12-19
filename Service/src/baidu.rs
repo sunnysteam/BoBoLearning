@@ -282,18 +282,17 @@ impl BaiduCloud {
         &self.inner.root_path
     }
 
-    /// 返回指定类型的直接子文件，并再次确保文件名倒序稳定排列。
+    /// 保留缓存目录的原名和顺序，展示名排序由列表接口统一处理。
     pub async fn list_media(
         &self,
         kind: CloudMediaKind,
     ) -> std::result::Result<Vec<CloudMediaEntry>, BaiduCloudError> {
-        let mut items = self
+        let items = self
             .load_catalog(false)
             .await?
             .into_iter()
             .filter(|item| item.kind == kind)
             .collect::<Vec<_>>();
-        sort_by_file_name_desc(&mut items);
         Ok(items)
     }
 

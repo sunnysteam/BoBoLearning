@@ -77,7 +77,7 @@ impl EdgeRelay {
         if base_url.query().is_some() || base_url.fragment().is_some() {
             bail!("BOBO_EDGE_RELAY_BASE_URL 不能包含查询参数或片段");
         }
-        if shared_secret.as_bytes().len() < 32 {
+        if shared_secret.len() < 32 {
             bail!("BOBO_EDGE_SHARED_SECRET 至少需要 32 个字节");
         }
         if ticket_ttl.is_zero() || ticket_ttl > Duration::from_secs(24 * 60 * 60) {

@@ -16,6 +16,8 @@ class CloudMediaItem {
     this.androidDirectLeaseUri,
     this.httpHeaders = const <String, String>{},
     this.source = 'unknown',
+    this.favoriteCount = 0,
+    this.commentCount = 0,
   });
 
   final String id;
@@ -24,6 +26,8 @@ class CloudMediaItem {
   final CloudMediaKind kind;
   final int sizeBytes;
   final int modifiedAt;
+  final int favoriteCount;
+  final int commentCount;
   final Uri thumbnailUri;
   final Uri contentUri;
   final Uri directContentUri;

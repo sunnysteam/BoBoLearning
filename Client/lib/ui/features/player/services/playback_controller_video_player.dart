@@ -57,6 +57,8 @@ class VideoPlayerPlaybackController extends PlaybackController {
   Future<void>? _releaseFuture;
   AndroidChunkedVideoProxy? _chunkProxy;
   bool _chunkProxyPrepared = false;
+  int _loadingProgressRevision = 0;
+  DateTime? _lastProgressNotification;
 
   static VideoPlayerController _createController(
     Uri uri,
@@ -83,6 +85,9 @@ class VideoPlayerPlaybackController extends PlaybackController {
 
   @override
   bool get usesExclusiveVideoView => _viewType == VideoViewType.platformView;
+
+  @override
+  int get loadingProgressRevision => _loadingProgressRevision;
 
   @override
   Widget buildVideo() => VideoPlayer(_controller);
@@ -139,6 +144,7 @@ class VideoPlayerPlaybackController extends PlaybackController {
       sourceUri: _activeUri,
       sourceLengthBytes: length,
       sourceHeaders: _activeHeaders,
+      onProgress: _reportLoadingProgress,
     );
     _chunkProxy = proxy;
     final localUri = await proxy.start();
@@ -153,6 +159,20 @@ class VideoPlayerPlaybackController extends PlaybackController {
     final proxy = _chunkProxy;
     _chunkProxy = null;
     await proxy?.dispose();
+  }
+
+  void _reportLoadingProgress(int _) {
+    if (_disposed) {
+      return;
+    }
+    final now = DateTime.now();
+    final previous = _lastProgressNotification;
+    if (previous != null && now.difference(previous) < const Duration(milliseconds: 250)) {
+      return;
+    }
+    _lastProgressNotification = now;
+    _loadingProgressRevision += 1;
+    _notify();
   }
 
   /// 华为/荣耀部分系统的 SurfaceTexture 与海思硬解码器组合会先失败，再回退到
