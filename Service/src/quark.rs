@@ -11,8 +11,8 @@ use futures_util::{StreamExt, stream};
 use reqwest::{
     Client, Method, Response, StatusCode, Url,
     header::{
-        ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, COOKIE, HeaderMap, HeaderValue, RANGE,
-        REFERER, SET_COOKIE, USER_AGENT,
+        ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue,
+        RANGE, REFERER, SET_COOKIE, USER_AGENT,
     },
 };
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
@@ -33,6 +33,7 @@ const DEFAULT_CATALOG_CACHE_SECS: u64 = 60;
 const DEFAULT_LINK_CACHE_SECS: u64 = 120;
 const MAX_RECURSIVE_DIRECTORIES: usize = 10_000;
 const MP4_PROBE_BYTES: u64 = 1024 * 1024;
+const MAX_MP4_BOX_HOPS: usize = 16;
 const MP4_TRAILING_PROBE_BYTES: u64 = 128;
 const PARALLEL_STREAM_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
 const PARALLEL_STREAM_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
@@ -280,6 +281,7 @@ impl QuarkCloud {
             .context("无法初始化夸克网盘 API 客户端")?;
         let media_client = Client::builder()
             .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::limited(10))
             .build()
             .context("无法初始化夸克网盘媒体客户端")?;
@@ -369,10 +371,7 @@ impl QuarkCloud {
     ) -> std::result::Result<QuarkEdgeLease, QuarkCloudError> {
         let entry = self.find_entry(id).await?;
         let url = self.resolve_download_url(id, force_refresh).await?;
-        let playable_size = self
-            .resolve_playable_size(&entry, url.clone())
-            .await
-            .unwrap_or_else(|| u64::try_from(entry.item.size_bytes).unwrap_or_default());
+        let (playable_size, url) = self.resolve_playable_size(&entry, url).await?;
         let puus = self
             .inner
             .cookie_store
@@ -396,10 +395,7 @@ impl QuarkCloud {
     ) -> std::result::Result<QuarkAndroidLease, QuarkCloudError> {
         let entry = self.find_entry(id).await?;
         let url = self.resolve_download_url(id, force_refresh).await?;
-        let playable_size = self
-            .resolve_playable_size(&entry, url.clone())
-            .await
-            .unwrap_or_else(|| u64::try_from(entry.item.size_bytes).unwrap_or_default());
+        let (playable_size, url) = self.resolve_playable_size(&entry, url).await?;
         let puus = self
             .inner
             .cookie_store
@@ -460,12 +456,9 @@ impl QuarkCloud {
         range: Option<&str>,
     ) -> std::result::Result<CloudContentResponse, QuarkCloudError> {
         let entry = self.find_entry(id).await?;
-        let mut url = self.resolve_download_url(id, false).await?;
+        let initial_url = self.resolve_download_url(id, false).await?;
+        let (playable_size, mut url) = self.resolve_playable_size(&entry, initial_url).await?;
         for attempt in 0..2 {
-            let playable_size = self
-                .resolve_playable_size(&entry, url.clone())
-                .await
-                .unwrap_or_else(|| u64::try_from(entry.item.size_bytes).unwrap_or_default());
             let sanitized = (entry.item.kind == CloudMediaKind::Video && playable_size > 0)
                 .then(|| sanitize_range(range, playable_size));
             if method == Method::GET
@@ -489,14 +482,37 @@ impl QuarkCloud {
                 None => range.map(str::to_owned),
             };
             let response = self
-                .send_media_request(upstream_method, url.clone(), upstream_range.as_deref())
+                .send_media_request(upstream_method, url, upstream_range.as_deref())
                 .await?;
-            if attempt == 0 && is_stale_media_status(response.status()) {
+            let invalid_range =
+                sanitized.is_some_and(|plan| !matches_sanitized_range(&response, plan));
+            if attempt == 0 && (invalid_range || is_stale_media_status(response.status())) {
+                drop(response);
                 self.inner.resolved_links.lock().await.remove(id);
                 url = self.resolve_download_url(id, true).await?;
                 continue;
             }
+            if invalid_range {
+                return Err(QuarkCloudError::Unavailable);
+            }
             return Ok(match sanitized {
+                Some(plan) if method == Method::GET && plan != SanitizedRange::Unsatisfiable => {
+                    let content_type = response
+                        .headers()
+                        .get(CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned)
+                        .or_else(|| video_content_type(&entry.item.file_name));
+                    let (start, end, status, content_range) = stream_metadata(plan, playable_size);
+                    let content_length = end - start + 1;
+                    CloudContentResponse::Streamed {
+                        stream: Box::pin(bounded_media_stream(response, content_length)),
+                        status,
+                        content_length,
+                        content_range,
+                        content_type,
+                    }
+                }
                 Some(plan) => {
                     let (response, status_override) =
                         rewrite_sanitized_response(response, plan, playable_size);
@@ -521,16 +537,7 @@ impl QuarkCloud {
         total_size: u64,
         content_type: Option<String>,
     ) -> CloudContentResponse {
-        let (start, end, status, content_range) = match range {
-            SanitizedRange::Full { start, end } => (start, end, StatusCode::OK, None),
-            SanitizedRange::Partial { start, end } => (
-                start,
-                end,
-                StatusCode::PARTIAL_CONTENT,
-                Some(format!("bytes {start}-{end}/{total_size}")),
-            ),
-            SanitizedRange::Unsatisfiable => unreachable!("无法满足的 Range 不会进入并发流"),
-        };
+        let (start, end, status, content_range) = stream_metadata(range, total_size);
         let chunks = split_byte_range(start, end, PARALLEL_STREAM_CHUNK_BYTES);
         let cloud = self.clone();
         let id = id.to_owned();
@@ -588,16 +595,9 @@ impl QuarkCloud {
                     continue;
                 }
             }
-            if response.status() != StatusCode::PARTIAL_CONTENT {
-                return Err(parallel_stream_error());
-            }
-            let returned = response
-                .headers()
-                .get(CONTENT_RANGE)
-                .and_then(|value| value.to_str().ok())
-                .and_then(parse_content_range)
-                .ok_or_else(parallel_stream_error)?;
-            if returned.0 != range || returned.1 <= range.end {
+            if response.status() != StatusCode::PARTIAL_CONTENT
+                || response_range(&response) != Some(range)
+            {
                 return Err(parallel_stream_error());
             }
             let expected_length = usize::try_from(range.end - range.start + 1)
@@ -607,65 +607,111 @@ impl QuarkCloud {
             {
                 return Err(parallel_stream_error());
             }
-            let bytes = match response.bytes().await {
-                Ok(bytes) => bytes,
+            match read_exact_bounded_bytes(response, expected_length).await {
+                Ok(bytes) => return Ok(bytes),
                 Err(_) if !is_last_attempt => {
                     self.inner.resolved_links.lock().await.remove(id);
                     wait_before_parallel_retry(attempt).await;
                     continue;
                 }
                 Err(_) => return Err(parallel_stream_error()),
-            };
-            if bytes.len() != expected_length {
-                return Err(parallel_stream_error());
             }
-            return Ok(bytes.to_vec());
         }
         Err(parallel_stream_error())
     }
 
-    async fn resolve_playable_size(&self, entry: &QuarkMediaEntry, url: Url) -> Option<u64> {
-        let source_size = u64::try_from(entry.item.size_bytes).ok()?;
+    async fn resolve_playable_size(
+        &self,
+        entry: &QuarkMediaEntry,
+        initial_url: Url,
+    ) -> std::result::Result<(u64, Url), QuarkCloudError> {
+        let source_size = u64::try_from(entry.item.size_bytes).unwrap_or_default();
         if entry.item.kind != CloudMediaKind::Video
             || extension(&entry.item.file_name).as_deref() != Some("mp4")
-            || source_size < 32
         {
-            return Some(source_size);
+            return Ok((source_size, initial_url));
+        }
+        if source_size == 0 {
+            return Err(QuarkCloudError::Unavailable);
+        }
+        if source_size < 32 {
+            return Ok((source_size, initial_url));
         }
         if let Some(cached) = self.inner.playable_sizes.lock().await.get(&entry.item.id)
             && cached.source_size == source_size
         {
-            return Some(cached.playable_size);
+            return Ok((cached.playable_size, initial_url));
         }
 
-        let probe_end = source_size.saturating_sub(1).min(MP4_PROBE_BYTES - 1);
-        let probe_range = format!("bytes=0-{probe_end}");
-        let probe = self
-            .send_media_request(Method::GET, url.clone(), Some(&probe_range))
-            .await
-            .ok()?;
-        if !matches!(probe.status(), StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
-            return None;
-        }
-        let bytes = probe.bytes().await.ok()?;
-        let candidate = detect_mp4_media_end(&bytes, source_size).unwrap_or(source_size);
-        let playable_size = if candidate < source_size {
-            let trailing_end = candidate
-                .saturating_add(MP4_TRAILING_PROBE_BYTES - 1)
-                .min(source_size - 1);
-            let trailing_range = format!("bytes={candidate}-{trailing_end}");
-            let trailing = self
-                .send_media_request(Method::GET, url, Some(&trailing_range))
-                .await
-                .ok()?;
-            let trailing_bytes = trailing.bytes().await.ok()?;
-            if is_huawei_debug_video_trailer(&trailing_bytes) {
-                candidate
-            } else {
-                source_size
+        let mut url = initial_url;
+        let mut refreshed = false;
+        let mut hops = 0;
+        let mut state = Mp4ProbeState::Prefix;
+        let playable_size = loop {
+            let (start, limit) = match state {
+                Mp4ProbeState::Prefix => (0, MP4_PROBE_BYTES),
+                Mp4ProbeState::ContinueAt { offset, .. } => {
+                    if hops == MAX_MP4_BOX_HOPS || source_size - offset < 8 {
+                        return Err(QuarkCloudError::Unavailable);
+                    }
+                    hops += 1;
+                    (offset, 16)
+                }
+                Mp4ProbeState::CandidateEnd(end) => (end, MP4_TRAILING_PROBE_BYTES),
+                Mp4ProbeState::ConfirmedNoTrailer => break source_size,
+                Mp4ProbeState::Inconclusive => return Err(QuarkCloudError::Unavailable),
+            };
+            let probe_len = limit.min(source_size - start);
+            let end = start + probe_len - 1;
+            let range = format!("bytes={start}-{end}");
+            let probe = self
+                .send_media_request(Method::GET, url.clone(), Some(&range))
+                .await?;
+            if is_stale_media_status(probe.status()) {
+                drop(probe);
+                self.inner
+                    .resolved_links
+                    .lock()
+                    .await
+                    .remove(&entry.item.id);
+                if refreshed {
+                    return Err(QuarkCloudError::Unavailable);
+                }
+                url = self.resolve_download_url(&entry.item.id, true).await?;
+                refreshed = true;
+                state = Mp4ProbeState::Prefix;
+                continue;
             }
-        } else {
-            source_size
+            if matches!(state, Mp4ProbeState::Prefix) {
+                if probe.status() != StatusCode::OK && !covers_prefix(&probe, end) {
+                    return Err(QuarkCloudError::Unavailable);
+                }
+                let bytes = read_prefix_bytes(probe, probe_len as usize)
+                    .await
+                    .map_err(|_| QuarkCloudError::Unavailable)?;
+                if bytes.len() < probe_len as usize {
+                    return Err(QuarkCloudError::Unavailable);
+                }
+                state = detect_mp4_media_end(&bytes, source_size, 0, false);
+                continue;
+            }
+            if probe.status() != StatusCode::PARTIAL_CONTENT
+                || response_content_range(&probe) != Some((ByteRange { start, end }, source_size))
+            {
+                return Err(QuarkCloudError::Unavailable);
+            }
+            let bytes = read_exact_bounded_bytes(probe, probe_len as usize)
+                .await
+                .map_err(|_| QuarkCloudError::Unavailable)?;
+            if let Mp4ProbeState::ContinueAt { saw_moov, .. } = state {
+                state = detect_mp4_media_end(&bytes, source_size, start, saw_moov);
+            } else {
+                break if is_huawei_debug_video_trailer(&bytes) {
+                    start
+                } else {
+                    source_size
+                };
+            }
         };
         self.inner.playable_sizes.lock().await.insert(
             entry.item.id.clone(),
@@ -674,7 +720,7 @@ impl QuarkCloud {
                 playable_size,
             },
         );
-        Some(playable_size)
+        Ok((playable_size, url))
     }
 
     async fn send_media_request(
@@ -1148,41 +1194,63 @@ fn validate_quark_url(url: &Url) -> std::result::Result<(), QuarkCloudError> {
     Ok(())
 }
 
-fn detect_mp4_media_end(probe: &[u8], source_size: u64) -> Option<u64> {
-    if probe.get(4..8) != Some(b"ftyp") {
-        return None;
+#[derive(Debug, Eq, PartialEq)]
+enum Mp4ProbeState {
+    Prefix,
+    ContinueAt { offset: u64, saw_moov: bool },
+    CandidateEnd(u64),
+    ConfirmedNoTrailer,
+    Inconclusive,
+}
+
+fn detect_mp4_media_end(
+    mut probe: &[u8],
+    source_size: u64,
+    mut offset: u64,
+    mut saw_moov: bool,
+) -> Mp4ProbeState {
+    use Mp4ProbeState::*;
+
+    if offset == 0 && probe.get(4..8) != Some(b"ftyp") {
+        return ConfirmedNoTrailer;
     }
-    let mut offset = 0usize;
-    let mut saw_moov = false;
-    while offset.checked_add(8)? <= probe.len() {
-        let mut atom_size = u64::from(u32::from_be_bytes(
-            probe.get(offset..offset + 4)?.try_into().ok()?,
-        ));
-        let atom_type = probe.get(offset + 4..offset + 8)?;
-        let mut header_size = 8u64;
-        if atom_size == 1 {
-            atom_size = u64::from_be_bytes(probe.get(offset + 8..offset + 16)?.try_into().ok()?);
-            header_size = 16;
-        } else if atom_size == 0 {
-            atom_size = source_size.checked_sub(u64::try_from(offset).ok()?)?;
+    loop {
+        let remaining = source_size - offset;
+        if remaining < 8 {
+            return Inconclusive;
         }
-        if atom_size < header_size {
-            return None;
+        // 普通头或扩展头跨越探测窗口时，从该头的起点重新读取。
+        if probe.len() < 8 {
+            return ContinueAt { offset, saw_moov };
         }
-        if atom_type == b"moov" {
-            saw_moov = true;
+        let atom_type = &probe[4..8];
+        let (atom_size, header_size) = match u32::from_be_bytes(probe[..4].try_into().unwrap()) {
+            0 => (remaining, 8),
+            1 if remaining < 16 => return Inconclusive,
+            1 if probe.len() < 16 => return ContinueAt { offset, saw_moov },
+            1 => (u64::from_be_bytes(probe[8..16].try_into().unwrap()), 16),
+            size => (u64::from(size), 8),
+        };
+        if atom_size < header_size || atom_size > remaining {
+            return Inconclusive;
         }
+        let next = offset + atom_size;
+        if next == source_size {
+            return ConfirmedNoTrailer;
+        }
+        saw_moov |= atom_type == b"moov";
         if atom_type == b"mdat" && saw_moov {
-            let media_end = u64::try_from(offset).ok()?.checked_add(atom_size)?;
-            return (media_end <= source_size).then_some(media_end);
+            return CandidateEnd(next);
         }
-        let next = u64::try_from(offset).ok()?.checked_add(atom_size)?;
-        if next > u64::try_from(probe.len()).ok()? {
-            break;
+        if atom_size > probe.len() as u64 {
+            return ContinueAt {
+                offset: next,
+                saw_moov,
+            };
         }
-        offset = usize::try_from(next).ok()?;
+        probe = &probe[atom_size as usize..];
+        offset = next;
     }
-    None
 }
 
 fn is_huawei_debug_video_trailer(bytes: &[u8]) -> bool {
@@ -1286,6 +1354,106 @@ fn parse_content_range(value: &str) -> Option<(ByteRange, u64)> {
     let end = end.parse::<u64>().ok()?;
     let total = total.parse::<u64>().ok()?;
     (start <= end && end < total).then_some((ByteRange { start, end }, total))
+}
+
+fn response_content_range(response: &Response) -> Option<(ByteRange, u64)> {
+    let header = response.headers().get(CONTENT_RANGE)?.to_str().ok()?;
+    parse_content_range(header)
+}
+
+fn response_range(response: &Response) -> Option<ByteRange> {
+    response_content_range(response).map(|(range, _)| range)
+}
+
+fn covers_prefix(response: &Response, end: u64) -> bool {
+    response.status() == StatusCode::PARTIAL_CONTENT
+        && response_range(response).is_some_and(|range| range.start == 0 && range.end >= end)
+}
+
+fn matches_sanitized_range(response: &Response, plan: SanitizedRange) -> bool {
+    match plan {
+        SanitizedRange::Unsatisfiable => true,
+        SanitizedRange::Full { end, .. } | SanitizedRange::Partial { start: 0, end } => {
+            covers_prefix(response, end)
+                || (response.status() == StatusCode::OK
+                    && response
+                        .headers()
+                        .get(CONTENT_LENGTH)
+                        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+                        .is_some_and(|length| length > end))
+        }
+        SanitizedRange::Partial { start, end } => {
+            response.status() == StatusCode::PARTIAL_CONTENT
+                && response_range(response) == Some(ByteRange { start, end })
+        }
+    }
+}
+
+fn stream_metadata(
+    range: SanitizedRange,
+    total_size: u64,
+) -> (u64, u64, StatusCode, Option<String>) {
+    match range {
+        SanitizedRange::Full { start, end } => (start, end, StatusCode::OK, None),
+        SanitizedRange::Partial { start, end } => (
+            start,
+            end,
+            StatusCode::PARTIAL_CONTENT,
+            Some(format!("bytes {start}-{end}/{total_size}")),
+        ),
+        SanitizedRange::Unsatisfiable => unreachable!("无法满足的 Range 不会进入视频流"),
+    }
+}
+
+async fn read_prefix_bytes(response: Response, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(max_bytes);
+    let mut stream = response.bytes_stream();
+    while bytes.len() < max_bytes {
+        let Some(chunk) = stream.next().await else {
+            break;
+        };
+        let chunk = chunk.map_err(io::Error::other)?;
+        bytes.extend_from_slice(&chunk[..chunk.len().min(max_bytes - bytes.len())]);
+    }
+    Ok(bytes)
+}
+
+async fn read_exact_bounded_bytes(response: Response, expected_len: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(expected_len);
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(io::Error::other)?;
+        if chunk.len() > expected_len - bytes.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "夸克分片超过预期长度",
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.len() != expected_len {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(bytes)
+}
+
+fn bounded_media_stream(
+    response: Response,
+    length: u64,
+) -> impl futures_util::Stream<Item = io::Result<Vec<u8>>> {
+    stream::try_unfold(Some((response, length)), |state| async move {
+        let Some((mut response, remaining)) = state else {
+            return Ok(None);
+        };
+        let chunk = response
+            .chunk()
+            .await
+            .map_err(io::Error::other)?
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        let count = remaining.min(chunk.len() as u64);
+        let next = (count < remaining).then_some((response, remaining - count));
+        Ok(Some((chunk[..count as usize].to_vec(), next)))
+    })
 }
 
 fn parallel_stream_error() -> io::Error {
@@ -1476,9 +1644,11 @@ mod tests {
     #[derive(Clone)]
     struct MockQuarkState {
         base_url: String,
+        downloads: Arc<std::sync::Mutex<usize>>,
         media_cookie: Arc<std::sync::Mutex<String>>,
         media_range: Arc<std::sync::Mutex<String>>,
         media_ranges: Arc<std::sync::Mutex<Vec<String>>>,
+        responses: Arc<std::sync::Mutex<VecDeque<AxumResponse>>>,
     }
 
     #[test]
@@ -1537,11 +1707,13 @@ mod tests {
         [(reqwest::header::HeaderName, &'static str); 1],
         Json<Value>,
     ) {
+        let mut downloads = state.downloads.lock().unwrap();
+        *downloads += 1;
         (
             [(SET_COOKIE, "__puus=download-refreshed; Path=/; HttpOnly")],
             Json(json!({
                 "code": 0,
-                "data": [{"download_url": format!("{}/media/video", state.base_url)}]
+                "data": [{"download_url": format!("{}/media/video?v={}", state.base_url, *downloads)}]
             })),
         )
     }
@@ -1562,6 +1734,9 @@ mod tests {
             .to_owned();
         *state.media_range.lock().unwrap() = range.clone();
         state.media_ranges.lock().unwrap().push(range.clone());
+        if let Some(response) = state.responses.lock().unwrap().pop_front() {
+            return response;
+        }
         let (start, end) = range
             .strip_prefix("bytes=")
             .and_then(|value| value.split_once('-'))
@@ -1584,9 +1759,11 @@ mod tests {
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let state = MockQuarkState {
             base_url,
+            downloads: Arc::default(),
             media_cookie: Arc::new(std::sync::Mutex::new(String::new())),
             media_range: Arc::new(std::sync::Mutex::new(String::new())),
             media_ranges: Arc::new(std::sync::Mutex::new(Vec::new())),
+            responses: Arc::default(),
         };
         let app = Router::new()
             .route("/account/info", get(mock_account))
@@ -1683,8 +1860,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn 识别_moov_在前且_mdat_后追加华为调试数据的_mp4() {
+    fn huawei_mp4() -> Vec<u8> {
         let mut probe = Vec::new();
         probe.extend_from_slice(&24u32.to_be_bytes());
         probe.extend_from_slice(b"ftyp");
@@ -1695,10 +1871,52 @@ mod tests {
         probe.extend_from_slice(b"mdat");
         probe.extend_from_slice(&[1; 8]);
         probe.extend_from_slice(b"modelJADAL50buildVersion4.2.0debugVideoInfo");
+        probe.resize(176, 0);
+        probe
+    }
 
-        assert_eq!(detect_mp4_media_end(&probe, 96), Some(48));
+    #[test]
+    fn 识别_moov_在前且_mdat_后追加华为调试数据的_mp4() {
+        let probe = huawei_mp4();
+        assert_eq!(
+            detect_mp4_media_end(&probe, probe.len() as u64, 0, false),
+            Mp4ProbeState::CandidateEnd(48)
+        );
         assert!(is_huawei_debug_video_trailer(&probe[48..]));
         assert!(!is_huawei_debug_video_trailer(b"free ordinary metadata"));
+    }
+
+    #[test]
+    fn 完整遍历与非法或跨窗口的_box_头分开判断() {
+        use Mp4ProbeState::*;
+
+        let media = huawei_mp4();
+        assert_eq!(
+            detect_mp4_media_end(&media[..48], 48, 0, false),
+            ConfirmedNoTrailer
+        );
+        assert_eq!(
+            detect_mp4_media_end(&media[..32], 32, 0, false),
+            ConfirmedNoTrailer
+        );
+        assert_eq!(
+            detect_mp4_media_end(&media[..36], 36, 0, false),
+            Inconclusive
+        );
+        assert_eq!(
+            detect_mp4_media_end(&media[..40], 47, 0, false),
+            Inconclusive
+        );
+        assert_eq!(
+            detect_mp4_media_end(&media[..36], 176, 0, false),
+            ContinueAt {
+                offset: 32,
+                saw_moov: true
+            }
+        );
+        let mut extended = b"\0\0\0\x01mdat".to_vec();
+        extended.extend_from_slice(&15u64.to_be_bytes());
+        assert_eq!(detect_mp4_media_end(&extended, 176, 32, true), Inconclusive);
     }
 
     #[test]
@@ -1745,22 +1963,74 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn 递归目录与_range_代理自动使用并持久化最新_cookie() {
-        let (mock, server) = start_mock_quark().await;
-        let directory = tempdir().unwrap();
-        let cookie_path = directory.path().join("cookie.txt");
-        fs::write(&cookie_path, "session=base; __puus=old").unwrap();
-        let cloud = QuarkCloud::build(
+    async fn mock_cloud(mock: &MockQuarkState, cookie_path: &Path) -> QuarkCloud {
+        fs::write(cookie_path, "session=base; __puus=old").unwrap();
+        QuarkCloud::build(
             "/菠萝乐园".to_owned(),
-            CookieStore::load(cookie_path.clone()).await.unwrap(),
+            CookieStore::load(cookie_path.to_owned()).await.unwrap(),
             Url::parse(&format!("{}/1/clouddrive/", mock.base_url)).unwrap(),
             Url::parse(&format!("{}/account/info", mock.base_url)).unwrap(),
             Duration::from_secs(60),
             Duration::from_secs(60),
             None,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    async fn assert_media_response(
+        content: CloudContentResponse,
+        expected_status: StatusCode,
+        expected_range: Option<&str>,
+        expected_length: u64,
+        expected_body: &[u8],
+    ) {
+        let (status, length, range, body) = match content {
+            CloudContentResponse::Upstream {
+                response,
+                status_override,
+            } => {
+                let headers = response.headers();
+                assert_eq!(headers[ACCEPT_RANGES], "bytes");
+                (
+                    status_override.unwrap_or(response.status()),
+                    headers[CONTENT_LENGTH]
+                        .to_str()
+                        .unwrap()
+                        .parse::<u64>()
+                        .unwrap(),
+                    headers
+                        .get(CONTENT_RANGE)
+                        .map(|v| v.to_str().unwrap().to_owned()),
+                    response.bytes().await.unwrap().to_vec(),
+                )
+            }
+            CloudContentResponse::Streamed {
+                mut stream,
+                status,
+                content_length,
+                content_range,
+                content_type,
+            } => {
+                assert_eq!(content_type.as_deref(), Some("video/mp4"));
+                let mut body = Vec::new();
+                while let Some(chunk) = stream.next().await {
+                    body.extend(chunk.unwrap());
+                }
+                (status, content_length, content_range, body)
+            }
+        };
+        assert_eq!(status, expected_status);
+        assert_eq!(length, expected_length);
+        assert_eq!(range.as_deref(), expected_range);
+        assert_eq!(body, expected_body);
+    }
+
+    #[tokio::test]
+    async fn 递归目录与_range_代理自动使用并持久化最新_cookie() {
+        let (mock, server) = start_mock_quark().await;
+        let directory = tempdir().unwrap();
+        let cookie_path = directory.path().join("cookie.txt");
+        let cloud = mock_cloud(&mock, &cookie_path).await;
 
         let videos = cloud.list_media(CloudMediaKind::Video).await.unwrap();
         let photos = cloud.list_media(CloudMediaKind::Photo).await.unwrap();
@@ -1774,21 +2044,14 @@ mod tests {
             .proxy_content("video", Method::GET, Some("bytes=2-5"))
             .await
             .unwrap();
-        let response = match content {
-            CloudContentResponse::Upstream {
-                response,
-                status_override,
-            } => {
-                assert_eq!(status_override, Some(StatusCode::PARTIAL_CONTENT));
-                response
-            }
-            CloudContentResponse::Streamed { .. } => {
-                panic!("夸克小 Range 应直接转发上游响应")
-            }
-        };
-        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
-        let body = response.bytes().await.unwrap();
-        assert_eq!(&body[..], b"2345");
+        assert_media_response(
+            content,
+            StatusCode::PARTIAL_CONTENT,
+            Some("bytes 2-5/9437184"),
+            4,
+            b"2345",
+        )
+        .await;
         assert_eq!(*mock.media_range.lock().unwrap(), "bytes=2-5");
         assert!(
             mock.media_cookie
@@ -1803,22 +2066,373 @@ mod tests {
         server.abort();
     }
 
+    fn partial_response(range: &str, body: impl Into<Body>) -> AxumResponse {
+        AxumResponse::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(CONTENT_RANGE, range)
+            .body(body.into())
+            .unwrap()
+    }
+
+    fn full_probe(mut prefix: Vec<u8>) -> AxumResponse {
+        prefix.resize(MP4_PROBE_BYTES as usize, 0);
+        partial_response("bytes 0-1048575/9437184", prefix)
+    }
+
+    fn large_moov_probe() -> AxumResponse {
+        let mut prefix = huawei_mp4()[..32].to_vec();
+        // 只构造首片，moov 从偏移 24 延伸到 2 MiB。
+        prefix[24..28].copy_from_slice(&(2_097_152u32 - 24).to_be_bytes());
+        full_probe(prefix)
+    }
+
+    #[tokio::test]
+    async fn 头部_200_和_206_正文短读均不缓存且恢复后仍裁剪() {
+        let (mock, server) = start_mock_quark().await;
+        let directory = tempdir().unwrap();
+        let cloud = mock_cloud(&mock, &directory.path().join("cookie.txt")).await;
+        let media = huawei_mp4();
+        for head in [
+            AxumResponse::new(Body::from(media[..24].to_vec())),
+            partial_response("bytes 0-1048575/9437184", media[..24].to_vec()),
+        ] {
+            mock.responses.lock().unwrap().push_back(head);
+            assert!(matches!(
+                cloud.edge_lease("video", false).await,
+                Err(QuarkCloudError::Unavailable)
+            ));
+            assert!(cloud.inner.playable_sizes.lock().await.is_empty());
+        }
+        mock.responses.lock().unwrap().extend([
+            full_probe(media.clone()),
+            partial_response("bytes 48-175/9437184", media[48..].to_vec()),
+        ]);
+        let lease = cloud.edge_lease("video", false).await.unwrap();
+        assert_eq!(lease.playable_size, 48);
+        assert_eq!(
+            cloud.inner.playable_sizes.lock().await["video"].playable_size,
+            48
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn 大_moov_只跳读十六字节_mdat_头并裁剪华为尾部() {
+        let (mock, server) = start_mock_quark().await;
+        let directory = tempdir().unwrap();
+        let cloud = mock_cloud(&mock, &directory.path().join("cookie.txt")).await;
+        let media = huawei_mp4();
+        mock.responses.lock().unwrap().extend([
+            large_moov_probe(),
+            partial_response("bytes 2097152-2097167/9437184", media[32..48].to_vec()),
+            partial_response("bytes 2097168-2097295/9437184", media[48..].to_vec()),
+        ]);
+        let lease = cloud.android_lease("video", false).await.unwrap();
+        assert_eq!(lease.playable_size, 2_097_168);
+        assert_eq!(
+            *mock.media_ranges.lock().unwrap(),
+            [
+                "bytes=0-1048575",
+                "bytes=2097152-2097167",
+                "bytes=2097168-2097295"
+            ]
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn 跳读拒绝错误状态范围总长和正文长度且不缓存() {
+        let (mock, server) = start_mock_quark().await;
+        let directory = tempdir().unwrap();
+        let cloud = mock_cloud(&mock, &directory.path().join("cookie.txt")).await;
+        let header = &huawei_mp4()[32..48];
+        for hop in [
+            AxumResponse::new(Body::from(header.to_vec())),
+            partial_response("bytes 2097153-2097168/9437184", header.to_vec()),
+            partial_response("bytes 2097152-2097167/9437185", header.to_vec()),
+            partial_response("bytes 2097152-2097167/9437184", header[..15].to_vec()),
+            partial_response("bytes 2097152-2097167/9437184", vec![0; 17]),
+        ] {
+            mock.responses
+                .lock()
+                .unwrap()
+                .extend([large_moov_probe(), hop]);
+            assert!(matches!(
+                cloud.edge_lease("video", false).await,
+                Err(QuarkCloudError::Unavailable)
+            ));
+            assert!(cloud.inner.playable_sizes.lock().await.is_empty());
+            assert_eq!(*mock.media_range.lock().unwrap(), "bytes=2097152-2097167");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn 跳读十六次仍未确认则停止且不缓存() {
+        let (mock, server) = start_mock_quark().await;
+        let directory = tempdir().unwrap();
+        let cloud = mock_cloud(&mock, &directory.path().join("cookie.txt")).await;
+        mock.responses.lock().unwrap().push_back(large_moov_probe());
+        mock.responses.lock().unwrap().extend((0..16).map(|i| {
+            let start = 2_097_152 + i * 16;
+            partial_response(
+                &format!("bytes {start}-{}/9437184", start + 15),
+                &b"\0\0\0\x10free12345678"[..],
+            )
+        }));
+        assert!(matches!(
+            cloud.edge_lease("video", false).await,
+            Err(QuarkCloudError::Unavailable)
+        ));
+        assert_eq!(mock.media_ranges.lock().unwrap().len(), 17);
+        assert!(cloud.inner.playable_sizes.lock().await.is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn 探测链接失效只刷新一次并从头重试返回新链接() {
+        let (mock, server) = start_mock_quark().await;
+        let directory = tempdir().unwrap();
+        let cloud = mock_cloud(&mock, &directory.path().join("cookie.txt")).await;
+        let expired = cloud.resolve_download_url("video", false).await.unwrap();
+        let media = huawei_mp4();
+        let stale = |status| {
+            AxumResponse::builder()
+                .status(status)
+                .body(Body::empty())
+                .unwrap()
+        };
+        mock.responses.lock().unwrap().extend([
+            stale(403),
+            full_probe(media.clone()),
+            partial_response("bytes 48-175/9437184", media[48..].to_vec()),
+        ]);
+        let lease = cloud.edge_lease("video", false).await.unwrap();
+        assert_eq!(lease.playable_size, 48);
+        assert_ne!(lease.url, expired);
+        assert_eq!(
+            lease.url,
+            cloud.resolve_download_url("video", false).await.unwrap()
+        );
+        assert_eq!(*mock.downloads.lock().unwrap(), 2);
+        assert_eq!(
+            *mock.media_ranges.lock().unwrap(),
+            ["bytes=0-1048575", "bytes=0-1048575", "bytes=48-175"]
+        );
+
+        cloud.inner.playable_sizes.lock().await.clear();
+        mock.responses.lock().unwrap().extend([
+            large_moov_probe(),
+            stale(412),
+            full_probe(media),
+            stale(401),
+        ]);
+        assert!(matches!(
+            cloud.android_lease("video", false).await,
+            Err(QuarkCloudError::Unavailable)
+        ));
+        assert_eq!(*mock.downloads.lock().unwrap(), 3);
+        assert!(mock.responses.lock().unwrap().is_empty());
+        assert!(cloud.inner.playable_sizes.lock().await.is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn 超大_200_探测读满前缀即返回不等待剩余正文() {
+        let (mock, server) = start_mock_quark().await;
+        let directory = tempdir().unwrap();
+        let cloud = mock_cloud(&mock, &directory.path().join("cookie.txt")).await;
+        // 声明 8 GiB，只发送探测窗口后保持连接，整包读取将无法完成。
+        let body = stream::once(async { Ok::<_, io::Error>(vec![0; MP4_PROBE_BYTES as usize]) })
+            .chain(stream::pending());
+        mock.responses.lock().unwrap().push_back(
+            AxumResponse::builder()
+                .header(CONTENT_LENGTH, 8_u64 << 30)
+                .body(Body::from_stream(body))
+                .unwrap(),
+        );
+        let lease = tokio::time::timeout(Duration::from_secs(3), cloud.edge_lease("video", false))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.playable_size, 9 * 1024 * 1024);
+        assert_eq!(*mock.media_range.lock().unwrap(), "bytes=0-1048575");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn 头尾探测失败不放行也不缓存并允许重新探测() {
+        let (mock, server) = start_mock_quark().await;
+        let directory = tempdir().unwrap();
+        let cloud = mock_cloud(&mock, &directory.path().join("cookie.txt")).await;
+        for head in [
+            partial_response("bytes 1-1048576/9437184", Body::empty()),
+            partial_response("bytes 0-23/9437184", Body::empty()),
+            AxumResponse::builder()
+                .status(206)
+                .body(Body::empty())
+                .unwrap(),
+        ] {
+            mock.responses.lock().unwrap().push_back(head);
+            assert!(matches!(
+                cloud.edge_lease("video", false).await,
+                Err(QuarkCloudError::Unavailable)
+            ));
+        }
+        for tail in [
+            AxumResponse::builder()
+                .status(503)
+                .body(Body::empty())
+                .unwrap(),
+            AxumResponse::new(Body::from(huawei_mp4())),
+            partial_response("bytes 47-174/9437184", vec![0; 128]),
+            partial_response("bytes 48-175/9437184", vec![0; 127]),
+            partial_response("bytes 48-175/9437184", vec![0; 129]),
+        ] {
+            mock.responses
+                .lock()
+                .unwrap()
+                .extend([full_probe(huawei_mp4()), tail]);
+            assert!(matches!(
+                cloud.android_lease("video", false).await,
+                Err(QuarkCloudError::Unavailable)
+            ));
+            assert!(cloud.inner.playable_sizes.lock().await.is_empty());
+            assert_eq!(*mock.media_range.lock().unwrap(), "bytes=48-175");
+        }
+        mock.responses.lock().unwrap().extend([
+            full_probe(huawei_mp4()),
+            partial_response("bytes 48-175/9437184", huawei_mp4()[48..].to_vec()),
+        ]);
+        assert_eq!(
+            cloud
+                .edge_lease("video", false)
+                .await
+                .unwrap()
+                .playable_size,
+            48
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn 非零起点拒绝_200_与错位_206_且仅刷新一次() {
+        let (mock, server) = start_mock_quark().await;
+        let directory = tempdir().unwrap();
+        let cloud = mock_cloud(&mock, &directory.path().join("cookie.txt")).await;
+        mock.responses
+            .lock()
+            .unwrap()
+            .push_back(full_probe(Vec::new()));
+        for method in [Method::GET, Method::HEAD] {
+            for mismatch in [false, true] {
+                mock.responses.lock().unwrap().extend((0..2).map(|_| {
+                    if mismatch {
+                        partial_response("bytes 1-4/9437184", "1234")
+                    } else {
+                        AxumResponse::new(Body::from("012345"))
+                    }
+                }));
+                assert!(matches!(
+                    cloud
+                        .proxy_content("video", method.clone(), Some("bytes=2-5"))
+                        .await,
+                    Err(QuarkCloudError::Unavailable)
+                ));
+                assert!(mock.responses.lock().unwrap().is_empty());
+            }
+        }
+        assert_eq!(mock.media_ranges.lock().unwrap().len(), 9);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn 华为视频截断实际正文并校验_head_与越界响应() {
+        let (mock, server) = start_mock_quark().await;
+        let directory = tempdir().unwrap();
+        let cloud = mock_cloud(&mock, &directory.path().join("cookie.txt")).await;
+        let media = huawei_mp4();
+        mock.responses.lock().unwrap().extend([
+            full_probe(media.clone()),
+            partial_response("bytes 48-175/9437184", media[48..].to_vec()),
+            AxumResponse::new(Body::from(media.clone())),
+            partial_response("bytes 0-175/9437184", media.clone()),
+            partial_response("bytes 40-47/9437184", media[40..].to_vec()),
+            AxumResponse::new(Body::from(media.clone())),
+            partial_response("bytes 0-175/9437184", media.clone()),
+        ]);
+        for (method, range, status, header, length, body) in [
+            (Method::GET, None, StatusCode::OK, None, 48, &media[..48]),
+            (
+                Method::GET,
+                Some("bytes=0-"),
+                StatusCode::PARTIAL_CONTENT,
+                Some("bytes 0-47/48"),
+                48,
+                &media[..48],
+            ),
+            (
+                Method::GET,
+                Some("bytes=40-100"),
+                StatusCode::PARTIAL_CONTENT,
+                Some("bytes 40-47/48"),
+                8,
+                &media[40..48],
+            ),
+            (Method::HEAD, None, StatusCode::OK, None, 48, &[]),
+            (
+                Method::HEAD,
+                Some("bytes=0-15"),
+                StatusCode::PARTIAL_CONTENT,
+                Some("bytes 0-15/48"),
+                16,
+                &[],
+            ),
+            (
+                Method::GET,
+                Some("bytes=48-"),
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                Some("bytes */48"),
+                0,
+                &[],
+            ),
+        ] {
+            let content = cloud.proxy_content("video", method, range).await.unwrap();
+            assert_media_response(content, status, header, length, body).await;
+        }
+        assert_eq!(mock.media_ranges.lock().unwrap().len(), 8);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn 小范围流提前结束报告短读() {
+        let (mock, server) = start_mock_quark().await;
+        let directory = tempdir().unwrap();
+        let cloud = mock_cloud(&mock, &directory.path().join("cookie.txt")).await;
+        mock.responses.lock().unwrap().extend([
+            full_probe(Vec::new()),
+            partial_response("bytes 2-5/9437184", "23"),
+        ]);
+        let content = cloud
+            .proxy_content("video", Method::GET, Some("bytes=2-5"))
+            .await
+            .unwrap();
+        let CloudContentResponse::Streamed { mut stream, .. } = content else {
+            panic!("应按实际长度转发")
+        };
+        assert_eq!(stream.next().await.unwrap().unwrap(), b"23");
+        assert_eq!(
+            stream.next().await.unwrap().unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        server.abort();
+    }
+
     #[tokio::test]
     async fn 大视频_range_通过三个并发分片按序返回() {
         let (mock, server) = start_mock_quark().await;
         let directory = tempdir().unwrap();
-        let cookie_path = directory.path().join("cookie.txt");
-        fs::write(&cookie_path, "session=base").unwrap();
-        let cloud = QuarkCloud::build(
-            "/菠萝乐园".to_owned(),
-            CookieStore::load(cookie_path).await.unwrap(),
-            Url::parse(&format!("{}/1/clouddrive/", mock.base_url)).unwrap(),
-            Url::parse(&format!("{}/account/info", mock.base_url)).unwrap(),
-            Duration::from_secs(60),
-            Duration::from_secs(60),
-            None,
-        )
-        .unwrap();
+        let cloud = mock_cloud(&mock, &directory.path().join("cookie.txt")).await;
 
         let content = cloud
             .proxy_content("video", Method::GET, Some("bytes=0-9437183"))
@@ -1850,6 +2464,45 @@ mod tests {
         assert!(ranges.contains(&"bytes=0-4194303".to_owned()));
         assert!(ranges.contains(&"bytes=4194304-8388607".to_owned()));
         assert!(ranges.contains(&"bytes=8388608-9437183".to_owned()));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn 目录缺失有效长度的_mp4_拒绝绕过裁剪直接转发() {
+        let (mock, server) = start_mock_quark().await;
+        let directory = tempdir().unwrap();
+        let cloud = mock_cloud(&mock, &directory.path().join("cookie.txt")).await;
+        *cloud.inner.catalog.lock().await = CatalogCache {
+            loaded_at: Some(Instant::now()),
+            entries: vec![QuarkMediaEntry {
+                item: CloudMediaItem {
+                    id: "video".to_owned(),
+                    file_name: "VID_20261219_164417.mp4".to_owned(),
+                    size_bytes: 0,
+                    modified_at: 1_700_000_000,
+                    kind: CloudMediaKind::Video,
+                },
+                thumbnail_source: None,
+            }],
+        };
+        mock.responses
+            .lock()
+            .unwrap()
+            .push_back(AxumResponse::new(Body::from(huawei_mp4())));
+
+        assert!(matches!(
+            cloud.proxy_content("video", Method::GET, None).await,
+            Err(QuarkCloudError::Unavailable)
+        ));
+        assert!(matches!(
+            cloud.edge_lease("video", false).await,
+            Err(QuarkCloudError::Unavailable)
+        ));
+        assert!(matches!(
+            cloud.android_lease("video", false).await,
+            Err(QuarkCloudError::Unavailable)
+        ));
+        assert!(mock.media_ranges.lock().unwrap().is_empty());
         server.abort();
     }
 }

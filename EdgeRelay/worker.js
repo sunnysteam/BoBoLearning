@@ -4,16 +4,19 @@ const QUARK_USER_AGENT =
   "(KHTML, like Gecko) quark-cloud-drive/3.14.2 Chrome/112.0.5615.165 " +
   "Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch";
 const DEFAULT_CHUNK_BYTES = 4 * 1024 * 1024;
+const DEFAULT_INITIAL_CHUNK_BYTES = 1 * 1024 * 1024;
 const MIN_CHUNK_BYTES = 64 * 1024;
 const MAX_CHUNK_BYTES = 16 * 1024 * 1024;
 const MAX_UPSTREAM_ATTEMPTS = 3;
 const UPSTREAM_ATTEMPT_TIMEOUT_MS = 20_000;
+const LEASE_TIMEOUT_MS = 5_000;
 
 export default {
   async fetch(request, env) {
     try {
       return await handleRequest(request, env);
     } catch (error) {
+      if (request.signal?.aborted) throw error;
       console.error(
         "edge_request_failed",
         error instanceof Error ? error.message : "unknown_error",
@@ -43,26 +46,21 @@ async function handleRequest(request, env) {
     return plainError(403, "播放地址无效或已过期");
   }
 
-  let lease = await resolveLease(env, id, expires, ticket, false);
-  const rangePlan = constrainRange(
-    request.headers.get("range"),
-    resolveChunkBytes(env.EDGE_CHUNK_BYTES),
-    lease.playableSizeBytes,
-  );
-  if (rangePlan.unsatisfiable) {
-    return rangeNotSatisfiable(request, env, lease.playableSizeBytes);
-  }
-
+  const chunkBytes = resolveChunkBytes(env.EDGE_CHUNK_BYTES);
+  const initialChunkBytes = resolveInitialChunkBytes(env.EDGE_INITIAL_CHUNK_BYTES, chunkBytes);
+  const range = request.headers.get("range");
   const result = await fetchValidatedRange(
     request,
     env,
     id,
     expires,
     ticket,
-    lease,
-    rangePlan,
+    (size) => constrainRange(range, chunkBytes, size, initialChunkBytes),
   );
-  lease = result.lease;
+  const { lease, rangePlan } = result;
+  if (rangePlan.unsatisfiable) {
+    return rangeNotSatisfiable(request, env, lease.playableSizeBytes);
+  }
 
   const headers = new Headers();
   headers.set("content-type", result.contentType);
@@ -92,27 +90,28 @@ async function fetchValidatedRange(
   id,
   expires,
   ticket,
-  initialLease,
-  rangePlan,
+  planForSize,
 ) {
-  let lease = initialLease;
+  const clientSignal = request.signal;
+  let lease = await resolveLease(env, id, expires, ticket, false, clientSignal);
+  let rangePlan = planForSize(lease.playableSizeBytes);
+  if (rangePlan.unsatisfiable) return { lease, rangePlan };
   let authRefreshed = false;
   let lastError = new Error("上游视频暂时不可用");
 
   for (let attempt = 1; attempt <= MAX_UPSTREAM_ATTEMPTS; attempt += 1) {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), UPSTREAM_ATTEMPT_TIMEOUT_MS);
+    const { signal, cleanup } = timedSignal(clientSignal, UPSTREAM_ATTEMPT_TIMEOUT_MS);
+    let refreshLease = false;
     try {
       const upstream = await fetchQuark(
         request,
         lease,
         rangePlan.header,
-        controller.signal,
+        signal,
       );
-      if ([401, 403, 412].includes(upstream.status) && !authRefreshed) {
+      if ([401, 403, 412].includes(upstream.status)) {
         upstream.body?.cancel();
-        authRefreshed = true;
-        lease = await resolveLease(env, id, expires, ticket, true);
+        refreshLease = !authRefreshed && attempt < MAX_UPSTREAM_ATTEMPTS;
         lastError = new Error("上游租约已过期");
       } else if (isTransientStatus(upstream.status)) {
         upstream.body?.cancel();
@@ -129,41 +128,77 @@ async function fetchValidatedRange(
       ) {
         upstream.body?.cancel();
         lastError = new Error("上游分片响应不完整");
-      } else if (request.method === "HEAD") {
-        upstream.body?.cancel();
+      } else {
+        let body = null;
+        if (request.method === "HEAD") {
+          upstream.body?.cancel();
+        } else {
+          body = await readExactRangeBody(upstream, rangePlan.expectedLength, signal);
+        }
         return {
           lease,
-          body: null,
+          rangePlan,
+          body,
           attempts: attempt,
           contentType: upstream.headers.get("content-type") || "video/mp4",
         };
-      } else {
-        const body = await upstream.arrayBuffer();
-        if (body.byteLength !== rangePlan.expectedLength) {
-          lastError = new Error("上游分片提前结束");
-        } else {
-          return {
-            lease,
-            body,
-            attempts: attempt,
-            contentType: upstream.headers.get("content-type") || "video/mp4",
-          };
-        }
       }
     } catch (error) {
+      if (clientSignal?.aborted) throw error;
       lastError = error instanceof Error ? error : new Error("上游网络请求失败");
     } finally {
-      clearTimeout(timeout);
+      cleanup();
     }
 
+    // 刷新失败直接交给外层处理，不能再用已失效的租约请求分片。
+    if (refreshLease) {
+      authRefreshed = true;
+      const currentPlayableSize = lease.playableSizeBytes;
+      lease = await resolveLease(env, id, expires, ticket, true, clientSignal);
+      if (lease.playableSizeBytes !== currentPlayableSize) {
+        rangePlan = planForSize(lease.playableSizeBytes);
+        if (rangePlan.unsatisfiable) return { lease, rangePlan };
+      }
+    }
     if (attempt < MAX_UPSTREAM_ATTEMPTS) {
-      await delay(attempt === 1 ? 150 : 400);
+      await delay(attempt === 1 ? 150 : 400, clientSignal);
     }
   }
   throw lastError;
 }
 
-async function resolveLease(env, id, expires, ticket, force) {
+async function readExactRangeBody(response, expectedLength, signal) {
+  const reader = response.body.getReader();
+  const cancel = () => reader.cancel().catch(() => {});
+  signal?.addEventListener("abort", cancel, { once: true });
+  try {
+    if (signal?.aborted) {
+      cancel();
+      throw new DOMException("分片读取已取消", "AbortError");
+    }
+    const bytes = new Uint8Array(expectedLength);
+    let offset = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (signal?.aborted) throw new DOMException("分片读取已取消", "AbortError");
+      if (done) break;
+      if (value.byteLength > expectedLength - offset) {
+        cancel();
+        throw new Error("上游分片超过预期长度");
+      }
+      bytes.set(value, offset);
+      offset += value.byteLength;
+    }
+    if (offset !== expectedLength) throw new Error("上游分片提前结束");
+    return bytes;
+  } finally {
+    signal?.removeEventListener("abort", cancel);
+    reader.releaseLock();
+  }
+}
+
+async function resolveLease(env, id, expires, ticket, force, clientSignal) {
+  if (clientSignal?.aborted) throw clientSignal.reason;
   requireEnvironment(env);
   const base = ensureTrailingSlash(env.ORIGIN_API_BASE);
   const url = new URL(`internal/edge/quark/${encodeURIComponent(id)}`, base);
@@ -183,21 +218,27 @@ async function resolveLease(env, id, expires, ticket, force) {
     nonce,
   ].join("\n");
   const signature = await hmacBase64Url(env.EDGE_SHARED_SECRET, canonical);
-  const response = await fetch(url, {
-    method: "GET",
-    // Workers 不支持 redirect: "error"；manual 会保留 3xx，随后由 !ok 统一拒绝。
-    redirect: "manual",
-    headers: {
-      "x-bobo-edge-timestamp": timestamp,
-      "x-bobo-edge-nonce": nonce,
-      "x-bobo-edge-signature": signature,
-    },
-  });
-  if (!response.ok) {
-    response.body?.cancel();
-    throw new Error("边缘租约解析失败");
+  const { signal, cleanup } = timedSignal(clientSignal, LEASE_TIMEOUT_MS);
+  let value;
+  try {
+    const response = await fetch(url, {
+      method: "GET",
+      redirect: "manual",
+      signal,
+      headers: {
+        "x-bobo-edge-timestamp": timestamp,
+        "x-bobo-edge-nonce": nonce,
+        "x-bobo-edge-signature": signature,
+      },
+    });
+    if (!response.ok) {
+      response.body?.cancel();
+      throw new Error("边缘租约解析失败");
+    }
+    value = await response.json();
+  } finally {
+    cleanup();
   }
-  const value = await response.json();
   if (
     typeof value?.url !== "string" ||
     typeof value?.puus !== "string" ||
@@ -214,6 +255,7 @@ async function resolveLease(env, id, expires, ticket, force) {
 async function fetchQuark(clientRequest, lease, rangeHeader, signal) {
   let url = new URL(lease.url);
   for (let redirect = 0; redirect <= 4; redirect += 1) {
+    if (signal.aborted) throw signal.reason;
     validateQuarkUrl(url);
     const headers = new Headers({
       Cookie: `__puus=${lease.puus}`,
@@ -247,12 +289,20 @@ function resolveChunkBytes(value) {
   return Math.min(Math.max(parsed, MIN_CHUNK_BYTES), MAX_CHUNK_BYTES);
 }
 
-function constrainRange(value, chunkBytes, playableSizeBytes) {
+function resolveInitialChunkBytes(value, maxChunkBytes) {
+  const fallback = Math.min(DEFAULT_INITIAL_CHUNK_BYTES, maxChunkBytes);
+  if (value == null || value === "") return fallback;
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed)) return fallback;
+  return Math.min(Math.max(parsed, MIN_CHUNK_BYTES), maxChunkBytes);
+}
+
+function constrainRange(value, chunkBytes, playableSizeBytes, initialChunkBytes = chunkBytes) {
   if (!Number.isSafeInteger(playableSizeBytes) || playableSizeBytes <= 0) {
     throw new Error("有效视频长度无效");
   }
   if (!value) {
-    return buildRangePlan(0, playableSizeBytes - 1, null, chunkBytes, playableSizeBytes);
+    return buildRangePlan(0, playableSizeBytes - 1, null, initialChunkBytes, playableSizeBytes);
   }
   const normalized = value.trim();
   const suffix = normalized.match(/^bytes=-(\d+)$/i);
@@ -283,12 +333,13 @@ function constrainRange(value, chunkBytes, playableSizeBytes) {
     return unsatisfiableRange(chunkBytes);
   }
   if (start >= playableSizeBytes) return unsatisfiableRange(chunkBytes);
-  const end = Math.min(
+  return buildRangePlan(
+    start,
     requestedEnd ?? playableSizeBytes - 1,
-    start + chunkBytes - 1,
-    playableSizeBytes - 1,
+    normalized,
+    start === 0 && requestedEnd == null ? initialChunkBytes : chunkBytes,
+    playableSizeBytes,
   );
-  return buildRangePlan(start, end, normalized, chunkBytes, playableSizeBytes);
 }
 
 function buildRangePlan(start, requestedEnd, original, chunkBytes, playableSizeBytes) {
@@ -320,19 +371,44 @@ function unsatisfiableRange(chunkBytes) {
 function matchesContentRange(value, start, end) {
   if (typeof value !== "string") return false;
   const match = value.trim().match(/^bytes (\d+)-(\d+)\/(\d+|\*)$/i);
-  return (
-    match != null &&
-    Number(match[1]) === start &&
-    Number(match[2]) === end
-  );
+  if (match == null || Number(match[1]) !== start || Number(match[2]) !== end) {
+    return false;
+  }
+  return match[3] === "*" || Number(match[3]) > end;
 }
 
 function isTransientStatus(status) {
   return status === 408 || status === 429 || (status >= 500 && status <= 599);
 }
 
-function delay(milliseconds) {
-  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+function timedSignal(clientSignal, milliseconds) {
+  if (clientSignal?.aborted) throw clientSignal.reason;
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  const timer = setTimeout(abort, milliseconds);
+  clientSignal?.addEventListener("abort", abort, { once: true });
+  return {
+    signal: controller.signal,
+    cleanup() {
+      clearTimeout(timer);
+      clientSignal?.removeEventListener("abort", abort);
+    },
+  };
+}
+
+function delay(milliseconds, clientSignal) {
+  return new Promise((resolve, reject) => {
+    if (clientSignal?.aborted) return reject(clientSignal.reason);
+    const timer = setTimeout(() => {
+      clientSignal?.removeEventListener("abort", abort);
+      resolve();
+    }, milliseconds);
+    const abort = () => {
+      clearTimeout(timer);
+      reject(clientSignal.reason);
+    };
+    clientSignal?.addEventListener("abort", abort, { once: true });
+  });
 }
 
 async function hmacBase64Url(secret, message) {
@@ -396,7 +472,7 @@ function applyCors(headers, request, env) {
   }
 }
 
-export { constrainRange, matchesContentRange, resolveChunkBytes };
+export { constrainRange, matchesContentRange, resolveChunkBytes, resolveInitialChunkBytes };
 
 function rangeNotSatisfiable(request, env, playableSizeBytes) {
   const headers = new Headers({

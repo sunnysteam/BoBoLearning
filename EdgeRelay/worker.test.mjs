@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { webcrypto } from "node:crypto";
 import test from "node:test";
 
-import worker, { constrainRange, matchesContentRange, resolveChunkBytes } from "./worker.js";
+import worker, {
+  constrainRange, matchesContentRange, resolveChunkBytes, resolveInitialChunkBytes,
+} from "./worker.js";
 
 if (!globalThis.crypto) {
   Object.defineProperty(globalThis, "crypto", { value: webcrypto });
@@ -75,6 +77,8 @@ test("无 Range 请求也只领取第一个完整分片", () => {
 
 test("只接受与请求起止一致的 Content-Range", () => {
   assert.equal(matchesContentRange("bytes 10-99/1000", 10, 99), true);
+  assert.equal(matchesContentRange("bytes 10-99/*", 10, 99), true);
+  assert.equal(matchesContentRange("bytes 10-99/50", 10, 99), false);
   assert.equal(matchesContentRange("bytes 10-98/1000", 10, 99), false);
   assert.equal(matchesContentRange(null, 10, 99), false);
 });
@@ -134,4 +138,190 @@ test("Worker 在完整响应前重试临时失败并改写为有效总长度", a
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+const env = {
+  ORIGIN_API_BASE: "https://origin.example.com/api/v1/",
+  EDGE_SHARED_SECRET: "s".repeat(32),
+  ALLOWED_ORIGIN: "https://app.example.com",
+};
+
+function mediaRequest(range, signal) {
+  return new Request(
+    `https://edge.example.com/v/video?expires=9999999999&ticket=${"a".repeat(32)}`,
+    { headers: range ? { range } : {}, signal },
+  );
+}
+
+function mockRelay(t, media, refreshResult = playableSizeBytes) {
+  const leases = [];
+  const ranges = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (url.hostname === "origin.example.com") {
+      const force = url.searchParams.get("force") === "true";
+      leases.push(force);
+      if (force && refreshResult instanceof Response) return refreshResult;
+      return Response.json({
+        url: "https://video.quark.cn/test.mp4",
+        puus: "temporary",
+        playableSizeBytes: force ? refreshResult : playableSizeBytes,
+      });
+    }
+    const range = init.headers.get("range");
+    ranges.push(range);
+    return media(range, ranges.length, init.signal);
+  });
+  return { leases, ranges };
+}
+
+function partial(range, body) {
+  return new Response(body, {
+    status: 206,
+    headers: { "content-range": `${range.replace("=", " ")}/${playableSizeBytes}` },
+  });
+}
+
+test("首片配置受常规分片上限约束，显式结束位置仍使用常规上限", () => {
+  assert.equal(resolveInitialChunkBytes(undefined, 131072), 131072);
+  assert.equal(resolveInitialChunkBytes("bad", chunkBytes), 1048576);
+  assert.equal(resolveInitialChunkBytes("1", chunkBytes), 65536);
+  assert.equal(resolveInitialChunkBytes("9999999", chunkBytes), chunkBytes);
+  assert.equal(constrainRange("bytes=0-2000000", chunkBytes, playableSizeBytes, 65536).end, 2000000);
+});
+
+test("Worker 无 Range 和开放式首片默认 1 MiB，后续 4 MiB，并支持首片配置", async (t) => {
+  const { ranges } = mockRelay(t, (range) => {
+    const [start, end] = range.slice(6).split("-").map(Number);
+    return partial(range, new Uint8Array(end - start + 1));
+  });
+  for (const [range, expected, config] of [
+    [null, 1048576, env],
+    ["bytes=0-", 1048576, env],
+    ["bytes=1048576-", chunkBytes, env],
+    ["bytes=0-", 131072, { ...env, EDGE_INITIAL_CHUNK_BYTES: "131072" }],
+  ]) {
+    const response = await worker.fetch(mediaRequest(range), config);
+    assert.equal(response.status, 206);
+    assert.equal(response.headers.get("x-bobo-edge-chunk-bytes"), String(expected));
+    assert.equal(response.headers.get("content-length"), String(expected));
+    assert.equal((await response.arrayBuffer()).byteLength, expected);
+  }
+  assert.deepEqual(ranges, [
+    "bytes=0-1048575", "bytes=0-1048575", "bytes=1048576-5242879", "bytes=0-131071",
+  ]);
+});
+
+test("无长度分片超限立刻取消，短读重试，完整分片才返回", { timeout: 3000 }, async (t) => {
+  const events = [];
+  const { ranges } = mockRelay(t, (range, attempt) => {
+    events.push(attempt);
+    if (attempt === 1) {
+      return partial(range, new ReadableStream({
+        start(controller) {
+          controller.enqueue(Uint8Array.of(2, 3, 4, 5));
+          controller.enqueue(Uint8Array.of(6));
+          // 保持流打开，等待读取器主动取消。
+        },
+        cancel() { events.push("取消"); },
+      }));
+    }
+    if (attempt === 2) return partial(range, Uint8Array.of(2, 3));
+    return partial(range, Uint8Array.of(2, 3, 4, 5));
+  });
+  const response = await worker.fetch(mediaRequest("bytes=2-5"), env);
+  assert.equal(response.status, 206);
+  assert.deepEqual([...new Uint8Array(await response.arrayBuffer())], [2, 3, 4, 5]);
+  assert.deepEqual(events, [1, "取消", 2, 3]);
+  assert.deepEqual(ranges, Array(3).fill("bytes=2-5"));
+});
+
+test("刷新租约缩短有效长度后重算上游范围和下游响应头", async (t) => {
+  const { ranges, leases } = mockRelay(t, (range, attempt) => attempt === 1
+    ? new Response(null, { status: 403 })
+    : partial(range, Uint8Array.of(4, 5)), 6);
+  const response = await worker.fetch(mediaRequest("bytes=4-9"), env);
+  assert.equal(response.status, 206);
+  assert.deepEqual(leases, [false, true]);
+  assert.deepEqual(ranges, ["bytes=4-9", "bytes=4-5"]);
+  assert.equal(response.headers.get("content-range"), "bytes 4-5/6");
+  assert.equal(response.headers.get("content-length"), "2");
+  assert.deepEqual([...new Uint8Array(await response.arrayBuffer())], [4, 5]);
+});
+
+test("CDN 返回 403 后强制刷新租约失败立即返回 502，不复用旧租约", async (t) => {
+  const { ranges, leases } = mockRelay(
+    t,
+    () => new Response(null, { status: 403 }),
+    new Response(null, { status: 502 }),
+  );
+  const response = await worker.fetch(mediaRequest("bytes=2-5"), env);
+  assert.equal(response.status, 502);
+  assert.deepEqual(leases, [false, true]);
+  assert.deepEqual(ranges, ["bytes=2-5"]);
+});
+
+test("刷新后起点越界立即返回最新长度的 416", async (t) => {
+  const { ranges, leases } = mockRelay(t, () => new Response(null, { status: 412 }), 4);
+  const response = await worker.fetch(mediaRequest("bytes=4-9"), env);
+  assert.equal(response.status, 416);
+  assert.equal(response.headers.get("content-range"), "bytes */4");
+  assert.deepEqual(leases, [false, true]);
+  assert.deepEqual(ranges, ["bytes=4-9"]);
+});
+
+test("租约请求独立等待 5 秒后取消并返回 502", { timeout: 8000 }, async (t) => {
+  let elapsed;
+  const fetchMock = t.mock.method(globalThis, "fetch", (_, { signal }) =>
+    new Promise((_, reject) => {
+      const start = performance.now();
+      signal.addEventListener("abort", () => {
+        elapsed = performance.now() - start;
+        reject(signal.reason);
+      });
+    }));
+  const response = await worker.fetch(mediaRequest("bytes=0-"), env);
+  assert.equal(response.status, 502);
+  assert.equal(fetchMock.mock.callCount(), 1);
+  assert.ok(elapsed >= 4900 && elapsed < 7500, `租约耗时 ${elapsed} ms`);
+});
+
+test("客户端读取中取消会终止等待中的流且不再重试", { timeout: 2000 }, async (t) => {
+  const client = new AbortController();
+  let cancelled = false;
+  let upstreamSignal;
+  const { ranges, leases } = mockRelay(t, (range, _, signal) => {
+    upstreamSignal = signal;
+    return partial(range, new ReadableStream({
+      start(controller) {
+        controller.enqueue(Uint8Array.of(0));
+        setTimeout(() => client.abort(), 10);
+      },
+      cancel() { cancelled = true; },
+    }));
+  });
+  await assert.rejects(worker.fetch(mediaRequest("bytes=0-2", client.signal), env), { name: "AbortError" });
+  assert.ok(upstreamSignal.aborted);
+  assert.ok(cancelled);
+  assert.deepEqual(leases, [false]);
+  assert.deepEqual(ranges, ["bytes=0-2"]);
+});
+
+test("退避期间客户端取消后不再请求上游或刷新租约", async (t) => {
+  const client = new AbortController();
+  const { ranges, leases } = mockRelay(t, () => {
+    setTimeout(() => client.abort(), 10);
+    return new Response(null, { status: 503 });
+  });
+  await assert.rejects(worker.fetch(mediaRequest("bytes=0-2", client.signal), env), { name: "AbortError" });
+  assert.deepEqual(leases, [false]);
+  assert.deepEqual(ranges, ["bytes=0-2"]);
+});
+
+test("第三次尝试才收到 403 时不再领取租约", async (t) => {
+  const { ranges, leases } = mockRelay(t, (_, attempt) =>
+    new Response(null, { status: attempt === 3 ? 403 : 503 }));
+  const response = await worker.fetch(mediaRequest("bytes=0-2"), env);
+  assert.equal(response.status, 502);
+  assert.deepEqual(leases, [false]);
+  assert.deepEqual(ranges, Array(3).fill("bytes=0-2"));
 });

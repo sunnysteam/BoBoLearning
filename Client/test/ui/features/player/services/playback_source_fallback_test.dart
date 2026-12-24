@@ -25,4 +25,15 @@ void main() {
     expect(source.activateFallback(), isFalse);
     expect(source.activeUri, primary);
   });
+
+  test('存在独立 MP4 地址时允许在 hls.js 不可用后回退，否则拒绝把清单交给原生标签', () {
+    final hls = Uri.parse('https://app.example/api/v1/videos/1/hls/v1/index.m3u8');
+    final mp4 = Uri.parse('https://app.example/api/v1/videos/1/stream');
+    final otherPlaylist = Uri.parse('https://app.example/api/v1/videos/1/fallback.M3U8');
+
+    expect(hasIndependentDirectFallback(mp4, null), isTrue);
+    expect(hasIndependentDirectFallback(mp4, hls), isTrue);
+    expect(hasIndependentDirectFallback(hls, hls), isFalse);
+    expect(hasIndependentDirectFallback(otherPlaylist, hls), isFalse);
+  });
 }

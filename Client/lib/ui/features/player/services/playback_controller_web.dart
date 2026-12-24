@@ -69,6 +69,8 @@ class NativeWebPlaybackController extends PlaybackController {
   }
 
   static const String _viewType = 'bobo-learning-native-video';
+  static const String _hlsScriptSrc = 'vendor/hls-1.6.16.min.js';
+  static const Duration _hlsScriptTimeout = Duration(seconds: 12);
   static const Duration _initialPlaybackFallbackTimeout = Duration(seconds: 8);
   static const Duration _stallQuietTimeout = Duration(seconds: 20);
   static const int _maxRecoveryAttempts = 2;
@@ -76,6 +78,7 @@ class NativeWebPlaybackController extends PlaybackController {
   static int _nextId = 1;
   static bool _viewFactoryRegistered = false;
   static web.HTMLDivElement? _preloadHost;
+  static Future<bool>? _hlsScriptLoadFuture;
 
   final PlaybackSourceFallback _sourceFallback;
   final Uri? _hlsUri;
@@ -84,6 +87,7 @@ class NativeWebPlaybackController extends PlaybackController {
   final Map<String, web.EventListener> _listeners = {};
   final Completer<void> _viewAttachedCompleter = Completer<void>();
 
+  Future<void>? _initializeFuture;
   Completer<void>? _playingCompleter;
   _Hls? _hls;
   bool _sourceAssigned = false;
@@ -185,30 +189,67 @@ class NativeWebPlaybackController extends PlaybackController {
     if (_isInitialized) {
       return Future<void>.value();
     }
+    final pending = _initializeFuture;
+    if (pending != null) {
+      return pending;
+    }
+    final initialization = _runInitialize();
+    _initializeFuture = initialization;
+    return initialization.whenComplete(() {
+      if (identical(_initializeFuture, initialization)) {
+        _initializeFuture = null;
+      }
+    });
+  }
 
+  Future<void> _runInitialize() async {
+    final generation = _sourceGeneration;
     if (!_sourceAssigned) {
       _sourceAssigned = true;
       _errorMessage = null;
-      _assignSource();
+      try {
+        await _assignSource(generation);
+      } on Object catch (error) {
+        if (_disposed || generation != _sourceGeneration) {
+          throw StateError('播放器已释放，无法继续初始化');
+        }
+        _sourceAssigned = false;
+        _errorMessage = error is StateError
+            ? error.message
+            : '当前浏览器暂时无法加载视频播放组件，请重新加载后再试';
+        _notify();
+        rethrow;
+      }
+    }
+    if (_disposed || generation != _sourceGeneration) {
+      throw StateError('播放器已释放，无法继续初始化');
     }
     // Web 初始化只负责完成元素和资源绑定，立即播放会让浏览器提升媒体请求优先级。
     _markInitialized();
-    return Future<void>.value();
   }
 
-  void _assignSource() {
+  Future<void> _assignSource(int generation) async {
     final hlsUri = _hlsUri;
     if (hlsUri != null && _supportsNativeHls()) {
       _videoElement.src = hlsUri.toString();
       _videoElement.load();
       return;
     }
-    if (hlsUri != null && _supportsHlsJs()) {
-      final hls = _Hls();
-      _hls = hls;
-      hls.loadSource(hlsUri.toString());
-      hls.attachMedia(_videoElement);
-      return;
+    if (hlsUri != null) {
+      final loaded = await _ensureHlsJsLoaded();
+      if (_disposed || generation != _sourceGeneration) {
+        return;
+      }
+      if (loaded) {
+        final hls = _Hls();
+        _hls = hls;
+        hls.loadSource(hlsUri.toString());
+        hls.attachMedia(_videoElement);
+        return;
+      }
+      if (!hasIndependentDirectFallback(_sourceFallback.activeUri, hlsUri)) {
+        throw StateError('当前浏览器暂时无法加载视频播放组件，请重新加载后再试');
+      }
     }
     _videoElement.src = _sourceFallback.activeUri.toString();
     _videoElement.load();
@@ -218,12 +259,66 @@ class NativeWebPlaybackController extends PlaybackController {
     return _videoElement.canPlayType('application/vnd.apple.mpegurl').isNotEmpty;
   }
 
-  bool _supportsHlsJs() {
+  static bool _supportsHlsJs() {
     try {
       return _Hls.isSupported();
     } on Object {
       return false;
     }
+  }
+
+  static Future<bool> _ensureHlsJsLoaded() {
+    if (_supportsHlsJs()) {
+      return Future<bool>.value(true);
+    }
+    final existing = _hlsScriptLoadFuture;
+    if (existing != null) {
+      return existing;
+    }
+    final completer = Completer<bool>();
+    final script = web.HTMLScriptElement()
+      ..src = _hlsScriptSrc
+      ..async = true;
+    Timer? timeout;
+
+    void finish(bool loaded, {bool removeScript = false}) {
+      if (completer.isCompleted) {
+        return;
+      }
+      timeout?.cancel();
+      if (removeScript) {
+        script.remove();
+      }
+      if (!loaded) {
+        _hlsScriptLoadFuture = null;
+      }
+      completer.complete(loaded);
+    }
+
+    script.addEventListener(
+      'load',
+      (web.Event _) {
+        final supported = _supportsHlsJs();
+        finish(supported, removeScript: !supported);
+      }.toJS,
+    );
+    script.addEventListener(
+      'error',
+      (web.Event _) {
+        finish(false, removeScript: true);
+      }.toJS,
+    );
+    timeout = Timer(_hlsScriptTimeout, () => finish(false, removeScript: true));
+
+    final parent = web.document.head ?? web.document.body;
+    if (parent == null) {
+      finish(false);
+      return completer.future;
+    }
+    final future = completer.future;
+    _hlsScriptLoadFuture = future;
+    parent.appendChild(script);
+    return future;
   }
 
   @override
@@ -620,17 +715,35 @@ class NativeWebPlaybackController extends PlaybackController {
       _videoElement.pause();
       _videoElement.removeAttribute('src');
       _videoElement.load();
-      _assignSource();
-    } on Object {
+      await _assignSource(generation);
+    } on Object catch (error) {
+      if (_disposed || generation != _sourceGeneration) {
+        return;
+      }
       _recovering = false;
+      if (!_playRequested || _isCompleted) {
+        _isBuffering = false;
+        _notify();
+        return;
+      }
       if (_recoveryAttempts >= _maxRecoveryAttempts) {
-        _failPlayback('视频连接中断，请检查网络后重新加载');
+        _failPlayback(
+          error is StateError ? error.message : '视频连接中断，请检查网络后重新加载',
+        );
       } else {
         _armStallWatchdog();
       }
       return;
     }
+    if (_disposed || generation != _sourceGeneration) {
+      return;
+    }
     _recovering = false;
+    if (!_playRequested || _isCompleted) {
+      _isBuffering = false;
+      _notify();
+      return;
+    }
     _armInitialPlaybackFallback();
     _armStallWatchdog();
     unawaited(_beginBrowserPlay(generation));
