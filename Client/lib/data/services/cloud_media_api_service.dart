@@ -5,7 +5,7 @@ import 'package:bobo_learning/data/models/cloud_media_api_model.dart';
 import 'package:bobo_learning/domain/models/cloud_media_item.dart';
 import 'package:http/http.dart' as http;
 
-/// 百度网盘内容接口调用失败。
+/// 夸克网盘内容接口调用失败。
 class CloudMediaApiException implements Exception {
   const CloudMediaApiException(this.message);
 
@@ -15,7 +15,7 @@ class CloudMediaApiException implements Exception {
   String toString() => message;
 }
 
-/// 后端百度网盘只读 HTTP 服务。
+/// 后端夸克网盘只读 HTTP 服务。
 class CloudMediaApiService {
   const CloudMediaApiService({required this.client, required this.apiBaseUri});
 
@@ -49,9 +49,9 @@ class CloudMediaApiService {
           })
           .toList(growable: false);
     } on TimeoutException {
-      throw const CloudMediaApiException('连接百度网盘超时啦，请稍后再试');
+      throw const CloudMediaApiException('连接夸克网盘超时啦，请稍后再试');
     } on http.ClientException {
-      throw const CloudMediaApiException('暂时连接不到百度网盘，请稍后再试');
+      throw const CloudMediaApiException('暂时连接不到夸克网盘，请稍后再试');
     } on FormatException catch (error) {
       throw CloudMediaApiException('云端内容解析失败：${error.message}');
     }
@@ -103,6 +103,6 @@ class CloudMediaApiService {
     } on FormatException {
       // 非 JSON 错误响应使用统一中文提示。
     }
-    return '百度网盘服务开小差了（${response.statusCode}）';
+    return '夸克网盘服务开小差了（${response.statusCode}）';
   }
 }

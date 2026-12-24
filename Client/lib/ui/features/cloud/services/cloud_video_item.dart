@@ -3,12 +3,10 @@ import 'package:bobo_learning/domain/models/video_item.dart';
 import 'package:bobo_learning/domain/repositories/cloud_media_repository.dart';
 import 'package:flutter/foundation.dart';
 
-const Map<String, String> _baiduDownloadHeaders = <String, String>{'User-Agent': 'pan.baidu.com'};
-
-/// Web 优先使用不携带凭据的边缘入口；Android 的百度直连仍保持原有安全约束。
+/// Web 优先使用不携带凭据的边缘入口；Android 优先按需换取夸克短时直连租约，
+/// 其余情况统一使用本站同源代理。
 VideoItem createCloudVideoItem(
   CloudMediaItem item, {
-  bool? useAndroidDirect,
   bool? useWebEdge,
   CloudDirectLease? androidLease,
 }) {
@@ -35,20 +33,12 @@ VideoItem createCloudVideoItem(
       fallbackHttpHeaders: item.httpHeaders,
     );
   }
-  final platformWantsDirect =
-      useAndroidDirect ?? (!kIsWeb && defaultTargetPlatform == TargetPlatform.android);
-  // Android 的 307 直连可能把自定义请求头继续带到网盘 CDN；存在本站登录头时改走代理，
-  // 避免把 Bearer Token 泄露给第三方域名。
-  final shouldUseDirect =
-      platformWantsDirect && item.httpHeaders.isEmpty && item.directContentUri != item.contentUri;
   return VideoItem(
     id: 'cloud-${item.id}',
     title: item.fileName,
     coverUri: item.thumbnailUri,
-    streamUri: shouldUseDirect ? item.directContentUri : item.contentUri,
-    httpHeaders: shouldUseDirect ? _baiduDownloadHeaders : item.httpHeaders,
-    fallbackStreamUri: shouldUseDirect ? item.contentUri : null,
-    fallbackHttpHeaders: shouldUseDirect ? item.httpHeaders : const <String, String>{},
+    streamUri: item.contentUri,
+    httpHeaders: item.httpHeaders,
   );
 }
 
@@ -71,5 +61,5 @@ Future<VideoItem> resolveCloudVideoItem(
       // 获取临时直链失败不阻断播放，现有 134 代理继续作为可靠回退。
     }
   }
-  return createCloudVideoItem(item, useAndroidDirect: useAndroidDirect);
+  return createCloudVideoItem(item, useWebEdge: wantsAndroidDirect ? false : null);
 }

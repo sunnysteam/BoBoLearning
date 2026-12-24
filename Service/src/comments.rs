@@ -20,7 +20,7 @@ pub const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS comments (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL REFERENCES users(id),
     category TEXT NOT NULL CHECK(category IN ('early_learning','cloud_video','cloud_photo')),
-    source TEXT NOT NULL CHECK(source IN ('local','quark','baidu')),
+    source TEXT NOT NULL CHECK(source IN ('local', 'quark')),
     media_id TEXT NOT NULL,
     parent_id INTEGER REFERENCES comments(id),
     content TEXT NOT NULL CHECK(length(content) BETWEEN 1 AND 500),
@@ -42,7 +42,7 @@ impl CommentQuery {
     fn valid(&self) -> bool {
         let source_valid = match self.category {
             FavoriteCategory::EarlyLearning => self.source == "local",
-            _ => matches!(self.source.as_str(), "quark" | "baidu"),
+            _ => self.source == "quark",
         };
         source_valid
             && !self.media_id.is_empty()

@@ -21,14 +21,14 @@ void main() {
 
   test('云端内容加载失败显示后端中文原因', () async {
     final viewModel = CloudMediaViewModel(
-      repository: const _FakeRepository(error: CloudMediaApiException('百度网盘授权已失效')),
+      repository: const _FakeRepository(error: CloudMediaApiException('夸克网盘登录已失效')),
       kind: CloudMediaKind.video,
     );
 
     await viewModel.loadInitial();
 
     expect(viewModel.state, CloudMediaLoadState.error);
-    expect(viewModel.errorMessage, '百度网盘授权已失效');
+    expect(viewModel.errorMessage, '夸克网盘登录已失效');
     viewModel.dispose();
   });
 }

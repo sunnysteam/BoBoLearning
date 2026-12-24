@@ -9,6 +9,7 @@
 /Service/hls-cache/*
 !/Service/hls-cache/.gitignore
 !/Service/hls-cache/README.md
+/Service/baidu-auth/
 
 # FVM Version Cache
 .fvm/

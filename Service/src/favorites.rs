@@ -45,7 +45,7 @@ pub struct MediaEngagementCounts {
 pub const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS favorites (
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     category TEXT NOT NULL CHECK(category IN ('early_learning', 'cloud_video', 'cloud_photo')),
-    source TEXT NOT NULL CHECK(source IN ('local', 'quark', 'baidu')),
+    source TEXT NOT NULL CHECK(source IN ('local', 'quark')),
     media_id TEXT NOT NULL,
     title TEXT NOT NULL,
     created_at INTEGER NOT NULL,

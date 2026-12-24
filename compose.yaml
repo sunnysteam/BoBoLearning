@@ -34,11 +34,6 @@ services:
         bind:
           create_host_path: false
       - type: bind
-        source: ${BOBO_BAIDU_AUTH_HOST_PATH:-./Service/baidu-auth}
-        target: /app/baidu-auth
-        bind:
-          create_host_path: false
-      - type: bind
         source: ${BOBO_QUARK_AUTH_HOST_PATH:-./Service/quark-auth}
         target: /app/quark-auth
         bind:
@@ -60,16 +55,6 @@ services:
       BOBO_HLS_PREWARM_LIMIT: ${BOBO_HLS_PREWARM_LIMIT:-0}
       BOBO_SCAN_DEBOUNCE_MS: 1500
       BOBO_SCAN_INTERVAL_SECS: 10
-      BOBO_BAIDU_ENABLED: ${BOBO_BAIDU_ENABLED:-false}
-      BOBO_BAIDU_ROOT_PATH: ${BOBO_BAIDU_ROOT_PATH:-/菠萝乐园}
-      BOBO_BAIDU_TOKEN_PATH: /app/baidu-auth/token.json
-      BOBO_BAIDU_CACHE_SECS: ${BOBO_BAIDU_CACHE_SECS:-60}
-      BOBO_BAIDU_LINK_CACHE_SECS: ${BOBO_BAIDU_LINK_CACHE_SECS:-300}
-      BOBO_BAIDU_RANGE_CACHE_SECS: ${BOBO_BAIDU_RANGE_CACHE_SECS:-120}
-      BOBO_BAIDU_RANGE_PREFETCH_BYTES: ${BOBO_BAIDU_RANGE_PREFETCH_BYTES:-4194304}
-      BOBO_BAIDU_RANGE_CACHE_MAX_BYTES: ${BOBO_BAIDU_RANGE_CACHE_MAX_BYTES:-67108864}
-      BAIDU_NETDISK_APP_KEY: ${BAIDU_NETDISK_APP_KEY:-}
-      BAIDU_NETDISK_SECRET_KEY: ${BAIDU_NETDISK_SECRET_KEY:-}
       BOBO_QUARK_ENABLED: ${BOBO_QUARK_ENABLED:-false}
       BOBO_QUARK_ROOT_PATH: ${BOBO_QUARK_ROOT_PATH:-/菠萝乐园}
       BOBO_QUARK_COOKIE_PATH: /app/quark-auth/cookie.txt
@@ -126,5 +111,5 @@ networks:
     name: bobo-learning-runtime
     driver: bridge
     driver_opts:
-      # 兼容部分服务器经 NAT 访问百度 HTTPS 时的路径 MTU，避免 TLS 握手分片超时。
+      # 兼容部分服务器经 NAT 访问云端 HTTPS 时的路径 MTU，避免 TLS 握手分片超时。
       com.docker.network.driver.mtu: "1400"

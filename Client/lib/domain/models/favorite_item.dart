@@ -51,6 +51,7 @@ class FavoriteItem {
     final time = json['createdAt'];
     final available = json['available'];
     final cover = json['coverUrl'];
+    // 兼容老数据库中可能残留的历史只读/可取消收藏来源（available=false），避免整批收藏解析失败。
     if (category == null ||
         source is! String ||
         !['local', 'quark', 'baidu'].contains(source) ||

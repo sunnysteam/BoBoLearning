@@ -124,7 +124,7 @@ void main() {
     expect(find.byKey(const Key('菠萝视频子页面')), findsOneWidget);
     expect(find.byKey(const Key('菠萝视频子页面标题')), findsOneWidget);
     expect(find.text('菠萝视频'), findsOneWidget);
-    expect(find.text('百度网盘视频内容'), findsOneWidget);
+    expect(find.text('夸克网盘视频内容'), findsOneWidget);
     expect(find.byKey(const Key('菠萝视频返回按钮')), findsOneWidget);
 
     await tester.tap(find.byKey(const Key('菠萝视频返回按钮')));
@@ -144,7 +144,7 @@ void main() {
     expect(find.byKey(const Key('菠萝相册子页面')), findsOneWidget);
     expect(find.byKey(const Key('菠萝相册子页面标题')), findsOneWidget);
     expect(find.text('菠萝相册'), findsOneWidget);
-    expect(find.text('百度网盘相册内容'), findsOneWidget);
+    expect(find.text('夸克网盘相册内容'), findsOneWidget);
     expect(find.byKey(const Key('菠萝相册返回按钮')), findsOneWidget);
 
     await tester.tap(find.byKey(const Key('菠萝相册返回按钮')));
@@ -219,8 +219,8 @@ Widget _buildTestApp({
         viewModel: HomeViewModel(repository: const _EmptyVideoRepository()),
         playbackControllerFactory: const _UnusedPlaybackControllerFactory(),
       ),
-      videoPageBuilder: (_) => const _StubSectionPage(title: '菠萝视频', content: '百度网盘视频内容'),
-      albumPageBuilder: (_) => const _StubSectionPage(title: '菠萝相册', content: '百度网盘相册内容'),
+      videoPageBuilder: (_) => const _StubSectionPage(title: '菠萝视频', content: '夸克网盘视频内容'),
+      albumPageBuilder: (_) => const _StubSectionPage(title: '菠萝相册', content: '夸克网盘相册内容'),
       userCenterPageBuilder: username == null
           ? null
           : (_) => Scaffold(

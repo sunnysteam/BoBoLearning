@@ -1,14 +1,11 @@
 use std::{io, pin::Pin};
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use axum::http::HeaderMap;
 use futures_util::Stream;
 use reqwest::{Method, Response, Url};
 
-use crate::{
-    baidu::{BaiduCloud, BaiduCloudError, BaiduContentResponse},
-    quark::{QuarkCloud, QuarkCloudError},
-};
+use crate::quark::{QuarkCloud, QuarkCloudError};
 
 /// 云端媒体类型。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -36,16 +33,11 @@ pub struct CloudMediaItem {
     pub kind: CloudMediaKind,
 }
 
-/// 云端内容代理可能直接转发上游响应，也可能命中百度的内存 Range 缓存。
+/// 云端内容代理直接转发上游响应或按顺序输出并发分片。
 pub enum CloudContentResponse {
     Upstream {
         response: Response,
         status_override: Option<reqwest::StatusCode>,
-    },
-    Cached {
-        bytes: Vec<u8>,
-        content_range: String,
-        content_type: Option<String>,
     },
     Streamed {
         stream: Pin<Box<dyn Stream<Item = std::result::Result<Vec<u8>, io::Error>> + Send>>,
@@ -73,47 +65,36 @@ pub struct CloudAndroidLease {
 /// 当前启用的单一云端媒体来源。
 #[derive(Clone)]
 pub enum CloudSource {
-    Baidu(BaiduCloud),
     Quark(QuarkCloud),
 }
 
 /// 不包含上游 URL 或凭据的安全错误。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CloudSourceError {
-    Baidu(BaiduCloudError),
     Quark(QuarkCloudError),
 }
 
 impl CloudSource {
-    /// 从环境变量初始化云端来源；同时启用两个来源会直接拒绝启动，避免内容混用。
+    /// 从环境变量初始化夸克网盘。
     pub async fn from_env() -> Result<Option<Self>> {
-        let baidu = BaiduCloud::from_env().await?;
-        let quark = QuarkCloud::from_env().await?;
-        match (baidu, quark) {
-            (Some(_), Some(_)) => bail!("百度网盘和夸克网盘不能同时启用，请只保留一个云端来源"),
-            (Some(cloud), None) => Ok(Some(Self::Baidu(cloud))),
-            (None, Some(cloud)) => Ok(Some(Self::Quark(cloud))),
-            (None, None) => Ok(None),
-        }
+        let cloud = QuarkCloud::from_env().await?;
+        Ok(cloud.map(Self::Quark))
     }
 
     pub fn provider_name(&self) -> &'static str {
         match self {
-            Self::Baidu(_) => "百度网盘",
             Self::Quark(_) => "夸克网盘",
         }
     }
 
     pub fn root_path(&self) -> &str {
         match self {
-            Self::Baidu(cloud) => cloud.root_path(),
             Self::Quark(cloud) => cloud.root_path(),
         }
     }
 
     pub fn supports_safe_direct(&self) -> bool {
         match self {
-            Self::Baidu(_) => true,
             Self::Quark(cloud) => cloud.supports_edge_direct(),
         }
     }
@@ -131,22 +112,6 @@ impl CloudSource {
         kind: CloudMediaKind,
     ) -> std::result::Result<Vec<CloudMediaItem>, CloudSourceError> {
         match self {
-            Self::Baidu(cloud) => cloud
-                .list_media(kind)
-                .await
-                .map(|items| {
-                    items
-                        .into_iter()
-                        .map(|item| CloudMediaItem {
-                            id: item.fs_id.to_string(),
-                            file_name: item.file_name,
-                            size_bytes: item.size_bytes,
-                            modified_at: item.modified_at,
-                            kind: item.kind,
-                        })
-                        .collect()
-                })
-                .map_err(CloudSourceError::Baidu),
             Self::Quark(cloud) => cloud
                 .list_media(kind)
                 .await
@@ -160,10 +125,6 @@ impl CloudSource {
         method: Method,
     ) -> std::result::Result<Response, CloudSourceError> {
         match self {
-            Self::Baidu(cloud) => cloud
-                .proxy_thumbnail(parse_baidu_id(id)?, method)
-                .await
-                .map_err(CloudSourceError::Baidu),
             Self::Quark(cloud) => cloud
                 .proxy_thumbnail(id, method)
                 .await
@@ -178,25 +139,6 @@ impl CloudSource {
         range: Option<&str>,
     ) -> std::result::Result<CloudContentResponse, CloudSourceError> {
         match self {
-            Self::Baidu(cloud) => cloud
-                .proxy_content(parse_baidu_id(id)?, method, range)
-                .await
-                .map(|content| match content {
-                    BaiduContentResponse::Upstream(response) => CloudContentResponse::Upstream {
-                        response,
-                        status_override: None,
-                    },
-                    BaiduContentResponse::Cached {
-                        bytes,
-                        content_range,
-                        content_type,
-                    } => CloudContentResponse::Cached {
-                        bytes,
-                        content_range,
-                        content_type,
-                    },
-                })
-                .map_err(CloudSourceError::Baidu),
             Self::Quark(cloud) => cloud
                 .proxy_content(id, method, range)
                 .await
@@ -210,11 +152,6 @@ impl CloudSource {
         id: &str,
     ) -> std::result::Result<Option<Url>, CloudSourceError> {
         match self {
-            Self::Baidu(cloud) => cloud
-                .direct_content_url(parse_baidu_id(id)?)
-                .await
-                .map(Some)
-                .map_err(CloudSourceError::Baidu),
             Self::Quark(cloud) => cloud
                 .edge_content_url(id)
                 .await
@@ -231,7 +168,6 @@ impl CloudSource {
         headers: &HeaderMap,
     ) -> bool {
         match self {
-            Self::Baidu(_) => false,
             Self::Quark(cloud) => {
                 cloud.verify_edge_resolve_request(id, expires, ticket, force_refresh, headers)
             }
@@ -244,7 +180,6 @@ impl CloudSource {
         force_refresh: bool,
     ) -> std::result::Result<Option<CloudEdgeLease>, CloudSourceError> {
         match self {
-            Self::Baidu(_) => Ok(None),
             Self::Quark(cloud) => cloud
                 .edge_lease(id, force_refresh)
                 .await
@@ -265,7 +200,6 @@ impl CloudSource {
         force_refresh: bool,
     ) -> std::result::Result<Option<CloudAndroidLease>, CloudSourceError> {
         match self {
-            Self::Baidu(_) => Ok(None),
             Self::Quark(cloud) => cloud
                 .android_lease(id, force_refresh)
                 .await
@@ -279,9 +213,4 @@ impl CloudSource {
                 .map_err(CloudSourceError::Quark),
         }
     }
-}
-
-fn parse_baidu_id(id: &str) -> std::result::Result<i64, CloudSourceError> {
-    id.parse::<i64>()
-        .map_err(|_| CloudSourceError::Baidu(BaiduCloudError::NotFound))
 }

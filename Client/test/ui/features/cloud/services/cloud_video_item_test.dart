@@ -15,17 +15,8 @@ void main() {
     directContentUri: Uri.parse('https://service.test/direct'),
   );
 
-  test('Android 云视频使用带百度 UA 的直连入口并保留代理回退', () {
-    final video = createCloudVideoItem(item, useAndroidDirect: true);
-
-    expect(video.streamUri, item.directContentUri);
-    expect(video.httpHeaders, {'User-Agent': 'pan.baidu.com'});
-    expect(video.fallbackStreamUri, item.contentUri);
-    expect(video.fallbackHttpHeaders, isEmpty);
-  });
-
-  test('Web 云视频只使用 134 同源流式代理', () {
-    final video = createCloudVideoItem(item, useAndroidDirect: false);
+  test('未配置边缘入口时 Web 云视频使用 134 同源流式代理', () {
+    final video = createCloudVideoItem(item, useWebEdge: false);
 
     expect(video.streamUri, item.contentUri);
     expect(video.httpHeaders, isEmpty);
@@ -45,7 +36,7 @@ void main() {
       edgeContentUri: Uri.parse('https://edge.test/v/ticket'),
     );
 
-    final video = createCloudVideoItem(edgeItem, useAndroidDirect: false, useWebEdge: true);
+    final video = createCloudVideoItem(edgeItem, useWebEdge: true);
 
     expect(video.streamUri, edgeItem.edgeContentUri);
     expect(video.httpHeaders, isEmpty);
@@ -53,26 +44,7 @@ void main() {
     expect(video.fallbackHttpHeaders, isEmpty);
   });
 
-  test('夸克未发布独立直链时 Android 仍使用同源代理且不携带百度请求头', () {
-    final proxyOnly = CloudMediaItem(
-      id: item.id,
-      fileName: item.fileName,
-      kind: item.kind,
-      sizeBytes: item.sizeBytes,
-      modifiedAt: item.modifiedAt,
-      thumbnailUri: item.thumbnailUri,
-      contentUri: item.contentUri,
-      directContentUri: item.contentUri,
-    );
-
-    final video = createCloudVideoItem(proxyOnly, useAndroidDirect: true);
-
-    expect(video.streamUri, proxyOnly.contentUri);
-    expect(video.httpHeaders, isEmpty);
-    expect(video.fallbackStreamUri, isNull);
-  });
-
-  test('存在本站登录头时 Android 禁止把令牌带到第三方直链', () {
+  test('未获取夸克直连租约时 Android 使用本站同源代理且保留登录头', () {
     final authenticated = CloudMediaItem(
       id: item.id,
       fileName: item.fileName,
@@ -85,19 +57,19 @@ void main() {
       httpHeaders: const {'Authorization': 'Bearer test-token'},
     );
 
-    final video = createCloudVideoItem(authenticated, useAndroidDirect: true);
+    final video = createCloudVideoItem(authenticated, useWebEdge: false);
 
     expect(video.streamUri, authenticated.contentUri);
     expect(video.httpHeaders, authenticated.httpHeaders);
     expect(video.fallbackStreamUri, isNull);
   });
 
-  test('Android 播放前按需换取夸克租约并保留 134 代理回退', () async {
+  test('Android 播放前按需换取夸克租约并使用裁剪后的可播放长度，保留 134 回退', () async {
     final leaseItem = CloudMediaItem(
       id: item.id,
       fileName: item.fileName,
       kind: item.kind,
-      sizeBytes: item.sizeBytes,
+      sizeBytes: 1000,
       modifiedAt: item.modifiedAt,
       thumbnailUri: item.thumbnailUri,
       contentUri: item.contentUri,
@@ -105,21 +77,49 @@ void main() {
       androidDirectLeaseUri: Uri.parse('https://service.test/android-direct-lease'),
       httpHeaders: const {'Authorization': 'Bearer app-token'},
     );
-    final repository = _LeaseRepository();
+    final repository = _LeaseRepository(playableSizeBytes: 860);
 
     final video = await resolveCloudVideoItem(leaseItem, repository, useAndroidDirect: true);
 
     expect(repository.requestCount, 1);
     expect(video.streamUri, Uri.parse('https://download.quark.cn/video.mp4'));
     expect(video.httpHeaders, const {'Cookie': '__puus=temporary'});
-    expect(video.streamLengthBytes, leaseItem.sizeBytes);
+    expect(video.streamLengthBytes, 860);
     expect(video.fallbackStreamUri, leaseItem.contentUri);
     expect(video.fallbackHttpHeaders, leaseItem.httpHeaders);
     expect(video.httpHeaders, isNot(contains('Authorization')));
   });
+
+  test('Android 夸克租约获取失败时无感回退到 134 同源代理', () async {
+    final leaseItem = CloudMediaItem(
+      id: item.id,
+      fileName: item.fileName,
+      kind: item.kind,
+      sizeBytes: 1000,
+      modifiedAt: item.modifiedAt,
+      thumbnailUri: item.thumbnailUri,
+      contentUri: item.contentUri,
+      directContentUri: item.contentUri,
+      edgeContentUri: Uri.parse('https://edge.test/v/ticket'),
+      androidDirectLeaseUri: Uri.parse('https://service.test/android-direct-lease'),
+      httpHeaders: const {'Authorization': 'Bearer app-token'},
+    );
+    final repository = _LeaseRepository(fail: true);
+
+    final video = await resolveCloudVideoItem(leaseItem, repository, useAndroidDirect: true);
+
+    expect(repository.requestCount, 1);
+    expect(video.streamUri, leaseItem.contentUri);
+    expect(video.httpHeaders, leaseItem.httpHeaders);
+    expect(video.fallbackStreamUri, isNull);
+  });
 }
 
 class _LeaseRepository implements CloudMediaRepository, CloudDirectLeaseRepository {
+  _LeaseRepository({this.playableSizeBytes, this.fail = false});
+
+  final int? playableSizeBytes;
+  final bool fail;
   int requestCount = 0;
 
   @override
@@ -128,10 +128,13 @@ class _LeaseRepository implements CloudMediaRepository, CloudDirectLeaseReposito
   @override
   Future<CloudDirectLease> fetchAndroidDirectLease(CloudMediaItem item) async {
     requestCount++;
+    if (fail) {
+      throw StateError('模拟租约接口暂时不可用');
+    }
     return CloudDirectLease(
       streamUri: Uri.parse('https://download.quark.cn/video.mp4'),
       httpHeaders: const {'Cookie': '__puus=temporary'},
-      playableSizeBytes: item.sizeBytes,
+      playableSizeBytes: playableSizeBytes ?? item.sizeBytes,
     );
   }
 }

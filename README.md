@@ -1,6 +1,6 @@
 # 菠萝乐园
 
-菠萝乐园是一个面向儿童的轻量内容应用，首页包含菠萝早教、菠萝视频和菠萝相册三个分类。菠萝早教由 Rust 服务自动发现新增 MP4；菠萝视频和菠萝相册由 Service 安全接入单一云端网盘来源的 `/菠萝乐园`。百度视频支持 Android 安全直连与 Web 代理，夸克图片和视频在 Android、Web 均由 Service 代理并自动续期 Cookie。客户端统一提供响应式内容网格、视频播放和图片大图浏览。
+菠萝乐园是一个面向儿童的轻量内容应用，首页包含菠萝早教、菠萝视频和菠萝相册三个分类。菠萝早教由 Rust 服务自动发现新增 MP4；菠萝视频和菠萝相册由 Service 安全接入夸克网盘的 `/菠萝乐园`，图片由 Service 代理，视频按平台支持 Android 临时直连、Web Cloudflare 边缘中转与 Service 代理回退，并自动续期 Cookie。客户端统一提供响应式内容网格、视频播放和图片大图浏览。
 
 视频详情与相册共用暗色沉浸工具栏和轻量圆形按钮。视频使用静态封面模糊背景，底部显示文件名、限宽播放控件和全屏按钮；Web 使用浏览器原生全屏，Android 使用沉浸式系统全屏，退出后恢复普通布局。手机上下滑切换视频，照片仍左右滑，桌面均提供左右按钮；视频播放完成后在当前分类内自动续播下一条，最后一条不循环。Web 对结束、缓冲和重播反馈做互斥处理，并关闭视频控制层透明度过渡，避免播放结束时出现图层残影。
 
@@ -34,7 +34,7 @@ docker compose down
 - 宿主机 `Service/data` 可写映射到容器 `/app/data`，SQLite 数据库不会进入镜像或 Git；数据库同时保存 Argon2 用户密码哈希和会话令牌摘要。
 - 宿主机 `Service/media` 作为新增内容收件箱映射到容器 `/app/media`，媒体不会进入镜像。
 - 宿主机 `Service/updates` 只读映射到容器 `/app/updates`，升级 APK 不会进入镜像。
-- 宿主机 `Service/baidu-auth` 与 `Service/quark-auth` 可写映射到容器独立授权目录，OAuth 令牌和 Cookie 不会进入镜像或 Git。
+- 宿主机 `Service/quark-auth` 可写映射到容器独立授权目录，Cookie 不会进入镜像或 Git。
 - 自动封面保存在 Docker 命名卷 `/app/cover-cache`，不会修改宿主机媒体文件。
 - HLS/CMAF 正式资产由宿主机 `Service/hls-cache` 映射到 `/app/hls-cache`，可直接查看、备份和迁移。正式 Compose 默认处理收件箱中的全部新增视频；将 `BOBO_HLS_PREWARM_LIMIT` 设为正整数可限制单次排队数量。
 - 两个容器均以非 root 用户运行，根文件系统只读，并禁用新增权限。
@@ -123,9 +123,9 @@ docker compose up -d --no-build service
 docker compose logs --follow service
 ```
 
-## 网盘视频和相册的排序
+## 夸克网盘视频和相册的排序
 
-百度和夸克都可以直接上传手机和微信文件。服务端将能识别的文件名统一成 `VID_年月日_时分秒` 或 `IMG_年月日_时分秒` 格式，保留毫秒、序号和扩展名。现有客户端按展示名倒序排列，同一列表里较新的内容排在前面。
+夸克网盘中可以直接上传手机和微信文件。服务端将能识别的文件名统一成 `VID_年月日_时分秒` 或 `IMG_年月日_时分秒` 格式，保留毫秒、序号和扩展名。现有客户端按展示名倒序排列，同一列表里较新的内容排在前面。
 
 | 网盘原名 | 客户端详情展示名 |
 | --- | --- |
@@ -134,47 +134,19 @@ docker compose logs --follow service
 
 微信文件名中的 13 位毫秒时间戳按北京时间换算，已有的年月日时分秒直接使用。这个时间可能是微信保存时间。服务端不下载媒体读取拍摄时间，也不修改网盘文件。无法识别时间的文件保留原名，仍按名称排序。
 
-## 百度网盘直连
+## 夸克网盘（Cookie 首次录入）
 
-百度网盘中的目标目录是“我的网盘”下的 `菠萝乐园`，开放 API 路径必须写成 `/菠萝乐园`，不能包含界面上的“我的网盘”。只读取这一层的直接子文件，视频进入“菠萝视频”，图片进入“菠萝相册”。
+夸克网盘中的目标目录是 `/菠萝乐园`，Service 递归读取目录中的视频和图片，视频进入“菠萝视频”，图片进入“菠萝相册”。
 
 相册大图沿用打开时的文件顺序：手机左滑下一张、右滑上一张，桌面宽度达到 1024px 时显示左右按钮，也支持左右方向键；照片上下滑不切换，视频仍保留上下滑。双击或双指可放大照片，放大后拖动查看细节、还原后恢复左右翻页。详情页先显示缩略图，再渐入清晰原图；等待超过 8 秒提示慢网络，超过 30 秒显示失败并允许重试。当前原图就绪后只预取下一张，不批量下载整本相册。
 
-在 `.env` 中填写开放平台应用的 `BAIDU_NETDISK_APP_KEY`、`BAIDU_NETDISK_SECRET_KEY`，并配置：
-
-```dotenv
-BOBO_BAIDU_AUTH_HOST_PATH=./Service/baidu-auth
-BOBO_BAIDU_ENABLED=true
-BOBO_BAIDU_ROOT_PATH=/菠萝乐园
-BOBO_BAIDU_CACHE_SECS=60
-BOBO_BAIDU_LINK_CACHE_SECS=300
-BOBO_BAIDU_RANGE_CACHE_SECS=120
-BOBO_BAIDU_RANGE_PREFETCH_BYTES=4194304
-BOBO_BAIDU_RANGE_CACHE_MAX_BYTES=67108864
-```
-
-首次启用或授权失效时运行设备码授权：
-
-```powershell
-docker compose run --rm service --authorize-baidu
-```
-
-按中文提示在浏览器确认后，令牌会写入已忽略的 `Service/baidu-auth/token.json`。Service 会在访问令牌到期前使用刷新令牌自动续期；任何百度凭证或令牌都不会发给 Flutter 客户端。Android 只会在请求本站 `directContentUrl` 时收到不含 `access_token` 的短期 CDN 307 跳转。
-
-列表接口为 `GET /api/v1/cloud/videos` 和 `GET /api/v1/cloud/photos`，每条内容同时提供 `contentUrl` 代理入口和 `directContentUrl` 安全跳转入口。V3.1 用户鉴权启用后 Android 与 Web 视频都使用 `contentUrl`，避免本站 Bearer Token 随 307 跳转发送给百度 CDN；无应用鉴权的历史模式仍保留 Android `directContentUrl` 能力。缩略图和图片始终经 Service 流式代理。
-
-Service 将不含令牌的最终 CDN 地址缓存 300 秒，避免每个 Range 都重复调用元数据接口和解析跳转。Web 代理收到有限单段 Range 后异步预读其后相邻 4 MiB，命中后直接从内存返回 `206`；默认缓存 TTL 为 120 秒、总上限为 64 MiB，后台最多同时预读 4 块，不落盘、不开启首包前同步缓冲。开放结尾、多段、`HEAD` 和预读失败不会触发缓存，仍按流式代理处理。上述四个参数均可通过对应 `BOBO_BAIDU_*` 环境变量调整，设为 `0` 可关闭相关缓存或预读。
-
-### 夸克网盘（Cookie 首次录入）
-
-夸克与百度共用现有 `/api/v1/cloud/*` 客户端契约，但同一时间只能启用一个来源。图片继续由 Service 代理；Android 视频领取短效最小租约后通过本机回环代理按 4 MiB 固定 Range 直连夸克，Web 视频则优先经 Cloudflare Worker 边缘中转并保留 Service 回退。Worker 会把浏览器开放式、有限或后缀单段 Range 同时限制在服务端探测的有效视频长度与最大 4 MiB 内，完整校验单片后再响应，临时断流对同一 Range 自动重试；媒体字节不经过 134。Service 回退链路仍支持 4 MiB、3 路并发分片预取。对部分华为手机录制的 MP4，Service 会识别 `mdat` 之后追加的 `debugVideoInfo` 私有数据，Android 本机代理、Web Worker 与 Service 回退链路都只在播放响应中隐藏该尾部并重写长度，原网盘文件不会被修改或截断。
+夸克网盘通过 `/api/v1/cloud/*` 接口提供内容。图片与缩略图由 Service 流式代理；Android 视频领取短效最小租约后通过本机回环代理按 4 MiB 固定 Range 直连夸克，Web 视频则优先经 Cloudflare Worker 边缘中转并保留 Service 回退。Worker 会把浏览器开放式、有限或后缀单段 Range 同时限制在服务端探测的有效视频长度与最大 4 MiB 内，完整校验单片后再响应，临时断流对同一 Range 自动重试；媒体字节不经过 134。Service 回退链路仍支持 4 MiB、3 路并发分片预取。对部分华为手机录制的 MP4，Service 会识别 `mdat` 之后追加的 `debugVideoInfo` 私有数据，Android 本机代理、Web Worker 与 Service 回退链路都只在播放响应中隐藏该尾部并重写长度，原网盘文件不会被修改或截断。
 
 1. 登录夸克网盘网页版，打开浏览器开发者工具，在 Network 中选择任意已登录的网盘请求，复制 Request Headers 里的完整 `Cookie` 值。
 2. 创建 `Service/quark-auth/cookie.txt`，把完整 Cookie 粘贴为单独一行；不要粘贴到 `.env`、源码或聊天记录。Linux 部署需确保授权目录和文件可由容器用户 `10001:10001` 写入。
-3. 在 `.env` 中关闭百度并启用夸克：
+3. 在 `.env` 中启用夸克：
 
 ```dotenv
-BOBO_BAIDU_ENABLED=false
 BOBO_QUARK_AUTH_HOST_PATH=./Service/quark-auth
 BOBO_QUARK_ENABLED=true
 BOBO_QUARK_ROOT_PATH=/菠萝乐园
@@ -199,18 +171,18 @@ BOBO_SESSION_DAYS=180
 BOBO_MEDIA_HOST_PATH=G:/BoBoMedia
 BOBO_HLS_HOST_PATH=G:/BoBoHlsAssets
 BOBO_UPDATE_HOST_PATH=G:/BoBoUpdates
-BOBO_BAIDU_AUTH_HOST_PATH=./Service/baidu-auth
+BOBO_QUARK_AUTH_HOST_PATH=./Service/quark-auth
 BOBO_COVER_CAPTURE_SECS=3
 BOBO_HLS_PREWARM_LIMIT=0
 ```
 
 APK 与 Web 的默认正式服务根地址均为 `https://wx.jiayuntong.com:5172/server/`，客户端会自动补齐 `api/v1/`。外层 Nginx 的 `/server/` 会去掉此前缀并转发到 Rust Service。`BOBO_PUBLIC_API_BASE_URL` 可在构建 Web 镜像时覆盖该地址。
 
-`BOBO_DATA_HOST_PATH`、`BOBO_MEDIA_HOST_PATH`、`BOBO_HLS_HOST_PATH`、`BOBO_UPDATE_HOST_PATH`、`BOBO_BAIDU_AUTH_HOST_PATH` 和 `BOBO_QUARK_AUTH_HOST_PATH` 必须指向已经存在的目录。Compose 不会替你创建目录，路径错误会直接启动失败，从而避免误挂载空目录。Windows Docker Desktop 需允许 Docker 访问对应盘符。
+`BOBO_DATA_HOST_PATH`、`BOBO_MEDIA_HOST_PATH`、`BOBO_HLS_HOST_PATH`、`BOBO_UPDATE_HOST_PATH` 和 `BOBO_QUARK_AUTH_HOST_PATH` 必须指向已经存在的目录。Compose 不会替你创建目录，路径错误会直接启动失败，从而避免误挂载空目录。Windows Docker Desktop 需允许 Docker 访问对应盘符。
 
 自动封面中间缓存由 Compose 命名卷 `cover-cache` 持久化；HLS/CMAF 正式资产使用 `BOBO_HLS_HOST_PATH` 指向的宿主机目录。`docker compose down --volumes` 只会删除自动封面缓存，不会删除正式资产 bind mount。
 
-Compose 为本项目的默认 bridge 网络固定使用 `1400` MTU，用于兼容部分服务器经 Docker NAT 访问百度 HTTPS 时的 TLS 握手分片问题；该设置仅作用于本项目网络，不修改 Docker 全局网络配置。
+Compose 为本项目的默认 bridge 网络固定使用 `1400` MTU，用于兼容部分服务器经 Docker NAT 访问云端 HTTPS 时的 TLS 握手分片问题；该设置仅作用于本项目网络，不修改 Docker 全局网络配置。
 
 ## Android 调试
 

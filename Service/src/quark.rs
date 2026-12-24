@@ -1782,7 +1782,7 @@ mod tests {
                 assert_eq!(status_override, Some(StatusCode::PARTIAL_CONTENT));
                 response
             }
-            CloudContentResponse::Cached { .. } | CloudContentResponse::Streamed { .. } => {
+            CloudContentResponse::Streamed { .. } => {
                 panic!("夸克小 Range 应直接转发上游响应")
             }
         };

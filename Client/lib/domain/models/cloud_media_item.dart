@@ -1,7 +1,7 @@
-/// 百度网盘内容类型。
+/// 夸克网盘内容类型。
 enum CloudMediaKind { video, photo }
 
-/// 客户端使用的百度网盘只读媒体模型。
+/// 客户端使用的夸克网盘只读媒体模型。
 class CloudMediaItem {
   const CloudMediaItem({
     required this.id,

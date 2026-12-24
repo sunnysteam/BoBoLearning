@@ -3,7 +3,7 @@ import 'package:bobo_learning/data/services/cloud_media_api_service.dart';
 import 'package:bobo_learning/domain/models/cloud_media_item.dart';
 import 'package:bobo_learning/domain/repositories/cloud_media_repository.dart';
 
-/// 百度网盘内容仓储默认实现。
+/// 夸克网盘内容仓储默认实现。
 class CloudMediaRepositoryImpl implements CloudMediaRepository, CloudDirectLeaseRepository {
   const CloudMediaRepositoryImpl({
     required this.apiService,

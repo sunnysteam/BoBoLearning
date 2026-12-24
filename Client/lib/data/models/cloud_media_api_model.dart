@@ -1,6 +1,6 @@
 import 'package:bobo_learning/domain/models/cloud_media_item.dart';
 
-/// 后端百度网盘列表中的单条原始模型。
+/// 后端夸克网盘列表中的单条原始模型。
 class CloudMediaApiModel {
   const CloudMediaApiModel({
     required this.id,

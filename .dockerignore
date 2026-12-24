@@ -21,6 +21,7 @@ Service/cover-cache/**
 !Service/cover-cache/.gitignore
 !Service/cover-cache/README.md
 Service/hls-cache/**
+Service/baidu-auth/**
 Service/quark-auth/**
 Service/data/**
 Service/updates/**

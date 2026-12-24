@@ -292,8 +292,8 @@ void main() {
         id: 'cloud',
         title: '云视频',
         coverUri: Uri.parse('https://service.test/thumb'),
-        streamUri: Uri.parse('https://service.test/direct'),
-        httpHeaders: const {'User-Agent': 'pan.baidu.com'},
+        streamUri: Uri.parse('https://download.quark.cn/video.mp4'),
+        httpHeaders: const {'Cookie': '__puus=temporary'},
         fallbackStreamUri: fallback,
       );
       final viewModel = PlayerViewModel(items: [item], initialIndex: 0, controllerFactory: factory);

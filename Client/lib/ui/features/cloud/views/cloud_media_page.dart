@@ -13,7 +13,7 @@ import 'package:bobo_learning/ui/features/player/view_models/player_view_model.d
 import 'package:bobo_learning/ui/features/player/views/player_page.dart';
 import 'package:flutter/material.dart';
 
-/// 百度网盘“菠萝视频”页面。
+/// 夸克网盘“菠萝视频”页面。
 class CloudVideoPage extends StatelessWidget {
   const CloudVideoPage({
     required this.viewModel,
@@ -38,7 +38,7 @@ class CloudVideoPage extends StatelessWidget {
   }
 }
 
-/// 百度网盘“菠萝相册”页面。
+/// 夸克网盘“菠萝相册”页面。
 class CloudAlbumPage extends StatelessWidget {
   const CloudAlbumPage({required this.viewModel, super.key});
 

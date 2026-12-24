@@ -9,7 +9,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
-  test('百度媒体仓储按文件名倒序并解析为本站同源地址', () async {
+  test('夸克媒体仓储按文件名倒序并解析为本站同源地址', () async {
     final client = MockClient((request) async {
       expect(request.url.toString(), 'https://example.test/server/api/v1/cloud/videos');
       return http.Response.bytes(
@@ -147,10 +147,10 @@ void main() {
     expect(items.single.directContentUri, items.single.contentUri);
   });
 
-  test('百度媒体接口优先展示后端中文错误', () async {
+  test('夸克媒体接口优先展示后端中文错误', () async {
     final client = MockClient(
       (_) async => http.Response(
-        '{"error":{"code":"baidu_unauthorized","message":"百度网盘授权已失效，请重新授权"}}',
+        '{"error":{"code":"quark_unauthorized","message":"夸克网盘登录已失效，请重新复制 Cookie"}}',
         503,
         headers: {'content-type': 'application/json; charset=utf-8'},
       ),
@@ -163,7 +163,11 @@ void main() {
     expect(
       () => service.fetchMedia(CloudMediaKind.photo),
       throwsA(
-        isA<CloudMediaApiException>().having((error) => error.message, '中文消息', '百度网盘授权已失效，请重新授权'),
+        isA<CloudMediaApiException>().having(
+          (error) => error.message,
+          '中文消息',
+          '夸克网盘登录已失效，请重新复制 Cookie',
+        ),
       ),
     );
   });

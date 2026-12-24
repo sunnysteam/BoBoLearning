@@ -23,7 +23,6 @@ use tower::ServiceExt;
 use tower_http::{cors::CorsLayer, services::ServeFile};
 
 use crate::auth::{AuthService, AuthenticatedUser};
-use crate::baidu::BaiduCloudError;
 use crate::cloud::{CloudContentResponse, CloudMediaKind, CloudSource, CloudSourceError};
 use crate::discovery::{CatalogStore, VideoEntry};
 use crate::favorites::{FavoriteCategory, FavoriteRecord};
@@ -359,7 +358,6 @@ async fn update_profile(
 pub(crate) fn cloud_source_key(cloud: &CloudSource) -> &'static str {
     match cloud {
         CloudSource::Quark(_) => "quark",
-        CloudSource::Baidu(_) => "baidu",
     }
 }
 
@@ -416,7 +414,7 @@ async fn set_favorite(
 ) -> Response {
     let source_valid = match input.category {
         FavoriteCategory::EarlyLearning => input.source == "local",
-        _ => matches!(input.source.as_str(), "quark" | "baidu"),
+        _ => input.source == "quark" || (!input.is_favorite && input.source == "baidu"),
     };
     if !source_valid
         || input.media_id.is_empty()
@@ -892,40 +890,6 @@ fn proxy_cloud_content_response(content: CloudContentResponse) -> Response {
             }
             response
         }
-        CloudContentResponse::Cached {
-            bytes,
-            content_range,
-            content_type,
-        } => {
-            let length = bytes.len();
-            let mut response = Response::new(Body::from(bytes));
-            *response.status_mut() = StatusCode::PARTIAL_CONTENT;
-            response.headers_mut().insert(
-                CONTENT_LENGTH,
-                HeaderValue::from_str(&length.to_string()).expect("内存 Range 长度应是有效响应头"),
-            );
-            response.headers_mut().insert(
-                CONTENT_RANGE,
-                HeaderValue::from_str(&content_range).expect("内存 Range 应是有效响应头"),
-            );
-            response
-                .headers_mut()
-                .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-            if let Some(content_type) = content_type
-                && let Ok(value) = HeaderValue::from_str(&content_type)
-            {
-                response.headers_mut().insert(CONTENT_TYPE, value);
-            }
-            response.headers_mut().insert(
-                CACHE_CONTROL,
-                HeaderValue::from_static("private, max-age=300"),
-            );
-            response.headers_mut().insert(
-                HeaderName::from_static("x-accel-buffering"),
-                HeaderValue::from_static("no"),
-            );
-            response
-        }
         CloudContentResponse::Streamed {
             stream,
             status,
@@ -1142,36 +1106,6 @@ fn cloud_disabled() -> Response {
 
 fn cloud_error_response(error: CloudSourceError) -> Response {
     let (provider, status, code, message) = match error {
-        CloudSourceError::Baidu(BaiduCloudError::NotFound) => (
-            "百度网盘",
-            StatusCode::NOT_FOUND,
-            "baidu_media_not_found",
-            "没有找到这个百度网盘文件",
-        ),
-        CloudSourceError::Baidu(BaiduCloudError::Unauthorized) => (
-            "百度网盘",
-            StatusCode::SERVICE_UNAVAILABLE,
-            "baidu_unauthorized",
-            "百度网盘授权已失效，请重新授权",
-        ),
-        CloudSourceError::Baidu(BaiduCloudError::RootNotFound) => (
-            "百度网盘",
-            StatusCode::SERVICE_UNAVAILABLE,
-            "baidu_root_not_found",
-            "百度网盘目录 /菠萝乐园 不存在",
-        ),
-        CloudSourceError::Baidu(BaiduCloudError::RateLimited) => (
-            "百度网盘",
-            StatusCode::TOO_MANY_REQUESTS,
-            "baidu_rate_limited",
-            "百度网盘访问过于频繁，请稍后再试",
-        ),
-        CloudSourceError::Baidu(BaiduCloudError::Unavailable) => (
-            "百度网盘",
-            StatusCode::BAD_GATEWAY,
-            "baidu_unavailable",
-            "百度网盘暂时不可用，请稍后再试",
-        ),
         CloudSourceError::Quark(QuarkCloudError::NotFound) => (
             "夸克网盘",
             StatusCode::NOT_FOUND,
@@ -1378,6 +1312,10 @@ mod tests {
 
     fn test_app_with_cloud(cloud: Option<CloudSource>) -> (TempDir, Router, String) {
         let root = tempdir().expect("临时目录应创建成功");
+        test_app_in(root, cloud)
+    }
+
+    fn test_app_in(root: TempDir, cloud: Option<CloudSource>) -> (TempDir, Router, String) {
         let media = root.path().join("media");
         fs::create_dir_all(media.join("课程")).expect("媒体目录应创建成功");
         fs::write(media.join("课程/颜色.mp4"), b"0123456789").expect("视频应写入成功");
@@ -1400,6 +1338,140 @@ mod tests {
             cors_origins: vec![HeaderValue::from_static("http://localhost:5000")],
         });
         (root, app, id)
+    }
+
+    async fn request_json(
+        app: &Router,
+        request: axum::http::Request<Body>,
+        status: StatusCode,
+    ) -> serde_json::Value {
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), status);
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn 旧库混合收藏保留原来源且只能幂等取消当前账号的百度收藏() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("auth.db");
+        // 用旧版来源约束建库，写入历史记录后按版本 5 重新启动服务。
+        let db = crate::auth::open_connection(&path).unwrap();
+        db.execute_batch(
+            &crate::favorites::SCHEMA.replace("'local', 'quark'", "'local', 'quark', 'baidu'"),
+        )
+        .unwrap();
+        let auth = AuthService::for_tests(path);
+        db.execute_batch(
+            "INSERT INTO users(username,password_hash,created_at) VALUES ('other','hash',0);
+             INSERT INTO favorites(user_id,category,source,media_id,title,created_at) VALUES
+             (1,'cloud_video','baidu','123','旧视频',1),
+             (2,'cloud_video','baidu','123','他人视频',1),
+             (1,'cloud_video','quark','123','夸克视频',2);",
+        )
+        .unwrap();
+        let cloud = crate::quark::QuarkCloud::with_cached_items_for_tests(vec![
+            crate::cloud::CloudMediaItem {
+                id: "123".into(),
+                file_name: "夸克视频.mp4".into(),
+                kind: CloudMediaKind::Video,
+                size_bytes: 10,
+                modified_at: 0,
+            },
+        ])
+        .await;
+        let (_root, app, id) = test_app_in(root, Some(CloudSource::Quark(cloud)));
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            5
+        );
+        db.execute(
+            "INSERT INTO favorites(user_id,category,source,media_id,title,created_at)
+             VALUES (1,'early_learning','local',?1,'颜色',3)",
+            [id],
+        )
+        .unwrap();
+        let request = Request::builder()
+            .uri("/api/v1/favorites")
+            .body(Body::empty())
+            .unwrap();
+        let json = request_json(&app, request, StatusCode::OK).await;
+        let items = json["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["source"], "local");
+        assert_eq!(items[0]["available"], true);
+        assert_eq!(items[1]["source"], "quark");
+        assert_eq!(items[1]["available"], true);
+        assert_eq!(items[2]["source"], "baidu");
+        assert_eq!(items[2]["title"], "旧视频");
+        assert_eq!(items[2]["available"], false);
+        assert_eq!(items[2].get("coverUrl"), Some(&serde_json::Value::Null));
+
+        for _ in 0..2 {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/favorites")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"category":"cloud_video","source":"baidu","mediaId":"123","isFavorite":false}"#))
+                .unwrap();
+            let json = request_json(&app, request, StatusCode::OK).await;
+            assert_eq!(json["isFavorite"], false);
+            let current = auth.list_favorites(1).await.unwrap();
+            assert_eq!(current.len(), 2);
+            assert_eq!(current[0].source, "local");
+            assert_eq!(current[1].source, "quark");
+            let other = auth.list_favorites(2).await.unwrap();
+            assert_eq!(other.len(), 1);
+            assert_eq!(other[0].title, "他人视频");
+        }
+    }
+
+    #[tokio::test]
+    async fn 新增收藏区分无效百度来源与未启用的夸克() {
+        let (_root, app, _) = test_app();
+        for (source, status, code) in [
+            ("baidu", StatusCode::BAD_REQUEST, "invalid_favorite"),
+            ("quark", StatusCode::CONFLICT, "source_changed"),
+        ] {
+            let payload = serde_json::json!({
+                "category":"cloud_video", "source":source, "mediaId":"123", "isFavorite":true
+            });
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/favorites")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            let json = request_json(&app, request, status).await;
+            assert_eq!(json["error"]["code"], code);
+        }
+    }
+
+    #[tokio::test]
+    async fn 评论列表计数和发送均拒绝百度来源() {
+        let (_root, app, _) = test_app();
+        for path in ["/api/v1/comments", "/api/v1/comments/count"] {
+            let request = Request::builder()
+                .uri(format!(
+                    "{path}?category=cloud_photo&source=baidu&mediaId=123"
+                ))
+                .body(Body::empty())
+                .unwrap();
+            let json = request_json(&app, request, StatusCode::BAD_REQUEST).await;
+            assert_eq!(json["error"]["code"], "invalid_comment_query");
+        }
+        let payload = serde_json::json!({
+            "category":"cloud_photo", "source":"baidu", "mediaId":"123",
+            "content":"这张照片真好看", "requestId":"comment-123"
+        });
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/comments")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        let json = request_json(&app, request, StatusCode::BAD_REQUEST).await;
+        assert_eq!(json["error"]["code"], "invalid_comment");
     }
 
     #[tokio::test]
@@ -1548,6 +1620,13 @@ mod tests {
             assert_eq!(items[1]["title"], original);
             assert_eq!(items[1]["fileName"], display);
             assert_eq!(items[1]["modifiedAt"], 42);
+            assert_eq!(items[1]["source"], "quark");
+            assert_eq!(items[1]["directContentUrl"], items[1]["contentUrl"]);
+            assert!(items[1].get("edgeContentUrl").is_none());
+            assert_eq!(
+                items[1]["androidDirectLeaseUrl"],
+                format!("/api/v1/cloud/media/{}/android-direct-lease", ids[1])
+            );
             assert_eq!(
                 items[1]["contentUrl"],
                 format!("/api/v1/cloud/media/{}/content", ids[1])
@@ -2265,23 +2344,8 @@ mod tests {
             .to_bytes();
         let text = String::from_utf8(body.to_vec()).expect("响应应为 UTF-8");
         assert!(text.contains("云端网盘内容尚未启用"));
-    }
-
-    #[tokio::test]
-    async fn 百度预读缓存响应保留_range_播放器所需响应头() {
-        let response = proxy_cloud_content_response(CloudContentResponse::Cached {
-            bytes: b"2345".to_vec(),
-            content_range: "bytes 2-5/10".to_owned(),
-            content_type: Some("video/mp4".to_owned()),
-        });
-
-        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(response.headers()[CONTENT_RANGE], "bytes 2-5/10");
-        assert_eq!(response.headers()[CONTENT_LENGTH], "4");
-        assert_eq!(response.headers()[ACCEPT_RANGES], "bytes");
-        assert_eq!(response.headers()[CONTENT_TYPE], "video/mp4");
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(&body[..], b"2345");
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["error"]["code"], "cloud_disabled");
     }
 
     #[tokio::test]
@@ -2301,32 +2365,6 @@ mod tests {
         assert_eq!(response.headers()[CONTENT_TYPE], "video/mp4");
         let body = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&body[..], b"2345");
-    }
-
-    #[test]
-    fn 百度列表同时发布代理与安全直连入口() {
-        let value = serde_json::to_value(CloudMediaResponse {
-            source: "baidu",
-            id: "123".to_owned(),
-            title: "旅行.mp4".to_owned(),
-            file_name: "旅行.mp4".to_owned(),
-            kind: "video",
-            size_bytes: 10,
-            modified_at: 20,
-            favorite_count: 2,
-            comment_count: 3,
-            thumbnail_url: "/thumbnail".to_owned(),
-            content_url: "/content".to_owned(),
-            direct_content_url: "/direct".to_owned(),
-            edge_content_url: None,
-            android_direct_lease_url: None,
-        })
-        .unwrap();
-
-        assert_eq!(value["contentUrl"], "/content");
-        assert_eq!(value["directContentUrl"], "/direct");
-        assert_eq!(value["favoriteCount"], 2);
-        assert_eq!(value["commentCount"], 3);
     }
 
     #[test]

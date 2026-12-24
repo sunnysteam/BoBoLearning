@@ -1,7 +1,6 @@
 mod api;
 mod asset_layout;
 mod auth;
-mod baidu;
 mod cloud;
 mod comments;
 mod config;
@@ -47,12 +46,9 @@ async fn run() -> Result<()> {
     if let Some(arguments) = hls_migration::parse_arguments(arguments.iter().cloned())? {
         return hls_migration::run(arguments);
     }
-    if arguments.len() == 1 && arguments[0] == "--authorize-baidu" {
-        return baidu::authorize_from_env().await;
-    }
     if !arguments.is_empty() {
         bail!(
-            "不支持的启动参数；支持 --authorize-baidu 或 --migrate-hls-folders <资产库路径> [--apply --service-stopped]"
+            "不支持的启动参数，仅支持 --migrate-hls-folders <资产库路径> [--apply --service-stopped]"
         );
     }
 
