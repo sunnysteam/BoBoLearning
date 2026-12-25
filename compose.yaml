@@ -15,19 +15,6 @@ services:
         bind:
           create_host_path: false
       - type: bind
-        source: ${BOBO_MEDIA_HOST_PATH:-./Service/media}
-        target: /app/media
-        bind:
-          create_host_path: false
-      - type: volume
-        source: cover-cache
-        target: /app/cover-cache
-      - type: bind
-        source: ${BOBO_HLS_HOST_PATH:-./Service/hls-cache}
-        target: /app/hls-cache
-        bind:
-          create_host_path: false
-      - type: bind
         source: ${BOBO_UPDATE_HOST_PATH:-./Service/updates}
         target: /app/updates
         read_only: true
@@ -45,18 +32,10 @@ services:
       BOBO_INITIAL_PASSWORD: ${BOBO_INITIAL_PASSWORD:?请在 .env 中设置初始用户密码}
       BOBO_SESSION_DAYS: ${BOBO_SESSION_DAYS:-180}
       BOBO_CORS_ORIGINS: ${BOBO_CORS_ORIGINS:-http://localhost:5170,http://127.0.0.1:5170}
-      BOBO_MEDIA_DIR: /app/media
-      BOBO_COVER_CACHE_DIR: /app/cover-cache
-      BOBO_HLS_CACHE_DIR: /app/hls-cache
       BOBO_UPDATE_DIR: /app/updates
-      BOBO_DEFAULT_COVER_PATH: /app/default-cover.png
-      BOBO_FFMPEG_BIN: ffmpeg
-      BOBO_COVER_CAPTURE_SECS: ${BOBO_COVER_CAPTURE_SECS:-3}
-      BOBO_HLS_PREWARM_LIMIT: ${BOBO_HLS_PREWARM_LIMIT:-0}
-      BOBO_SCAN_DEBOUNCE_MS: 1500
-      BOBO_SCAN_INTERVAL_SECS: 10
       BOBO_QUARK_ENABLED: ${BOBO_QUARK_ENABLED:-false}
       BOBO_QUARK_ROOT_PATH: ${BOBO_QUARK_ROOT_PATH:-/菠萝乐园}
+      BOBO_QUARK_EARLY_LEARNING_PATH: ${BOBO_QUARK_EARLY_LEARNING_PATH:-/菠萝早教}
       BOBO_QUARK_COOKIE_PATH: /app/quark-auth/cookie.txt
       BOBO_QUARK_CACHE_SECS: ${BOBO_QUARK_CACHE_SECS:-60}
       BOBO_QUARK_LINK_CACHE_SECS: ${BOBO_QUARK_LINK_CACHE_SECS:-120}
@@ -102,9 +81,6 @@ services:
       timeout: 3s
       retries: 5
       start_period: 5s
-
-volumes:
-  cover-cache:
 
 networks:
   default:

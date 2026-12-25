@@ -5,7 +5,11 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
 
-use crate::auth::{AuthService, unix_timestamp};
+use crate::{
+    auth::{AuthService, unix_timestamp},
+    cloud::{CloudMediaKind, CloudSource, CloudSourceError},
+    quark::QuarkCatalogScope,
+};
 
 /// 收藏保存稳定资源标识，不持久化网盘临时地址或认证信息。
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -17,6 +21,30 @@ pub enum FavoriteCategory {
 }
 
 impl FavoriteCategory {
+    pub fn media_target(self) -> (QuarkCatalogScope, CloudMediaKind) {
+        match self {
+            Self::EarlyLearning => (QuarkCatalogScope::EarlyLearning, CloudMediaKind::Video),
+            Self::CloudVideo => (QuarkCatalogScope::Cloud, CloudMediaKind::Video),
+            Self::CloudPhoto => (QuarkCatalogScope::Cloud, CloudMediaKind::Photo),
+        }
+    }
+
+    pub async fn find_title(
+        self,
+        cloud: &CloudSource,
+        id: &str,
+    ) -> Result<Option<String>, CloudSourceError> {
+        match self.media_target() {
+            (QuarkCatalogScope::EarlyLearning, _) => Ok(cloud
+                .find_early_learning_video(id)
+                .await?
+                .map(|entry| entry.title)),
+            (QuarkCatalogScope::Cloud, kind) => {
+                Ok(cloud.find_media(kind, id).await?.map(|item| item.file_name))
+            }
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::EarlyLearning => "early_learning",

@@ -5,52 +5,68 @@ class VideoItem {
     required this.title,
     required this.coverUri,
     required this.streamUri,
-    this.hlsUri,
+    this.source = 'quark',
     this.httpHeaders = const <String, String>{},
     this.streamLengthBytes,
     this.fallbackStreamUri,
     this.fallbackHttpHeaders = const <String, String>{},
     this.folderPath = '',
+    this.edgeStreamUri,
+    this.androidDirectLeaseUri,
+    this.favoriteCount = 0,
+    this.commentCount = 0,
   });
 
   final String id;
+  final String source;
   final String title;
   final String folderPath;
   final Uri coverUri;
   final Uri streamUri;
-  final Uri? hlsUri;
   final Map<String, String> httpHeaders;
   final int? streamLengthBytes;
   final Uri? fallbackStreamUri;
   final Map<String, String> fallbackHttpHeaders;
+  final Uri? edgeStreamUri;
+  final Uri? androidDirectLeaseUri;
+  final int favoriteCount;
+  final int commentCount;
 
   @override
   bool operator ==(Object other) {
     return other is VideoItem &&
         other.id == id &&
+        other.source == source &&
         other.title == title &&
         other.folderPath == folderPath &&
         other.coverUri == coverUri &&
         other.streamUri == streamUri &&
-        other.hlsUri == hlsUri &&
         _mapsEqual(other.httpHeaders, httpHeaders) &&
         other.streamLengthBytes == streamLengthBytes &&
         other.fallbackStreamUri == fallbackStreamUri &&
-        _mapsEqual(other.fallbackHttpHeaders, fallbackHttpHeaders);
+        _mapsEqual(other.fallbackHttpHeaders, fallbackHttpHeaders) &&
+        other.edgeStreamUri == edgeStreamUri &&
+        other.androidDirectLeaseUri == androidDirectLeaseUri &&
+        other.favoriteCount == favoriteCount &&
+        other.commentCount == commentCount;
   }
 
   @override
   int get hashCode => Object.hash(
     id,
+    source,
     title,
     folderPath,
     coverUri,
     streamUri,
-    hlsUri,
     _mapHash(httpHeaders),
     streamLengthBytes,
     fallbackStreamUri,
     _mapHash(fallbackHttpHeaders),
+    edgeStreamUri,
+    androidDirectLeaseUri,
+    favoriteCount,
+    commentCount,
   );
 }
 

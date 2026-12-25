@@ -58,10 +58,6 @@ void main() {
       expect(factory.controllers[0].playCount, 1);
       expect(factory.controllers[1].initializeCount, 1);
       expect(factory.controllers, hasLength(2));
-      expect(factory.hlsUris, [
-        Uri.parse('https://example.com/1/index.m3u8'),
-        Uri.parse('https://example.com/2/index.m3u8'),
-      ]);
       viewModel.dispose();
     });
 
@@ -366,6 +362,178 @@ void main() {
       expect(factory.fallbackStreamUri, source.streamUri);
       viewModel.dispose();
     });
+
+    test('退出播放页或重试覆盖时，迟到的异步租约绝不创建过期控制器', () async {
+      final exitGate = Completer<VideoItem>();
+      final exitFactory = _FakePlaybackControllerFactory();
+      final exitModel = PlayerViewModel(
+        items: [_video('exit-1')],
+        initialIndex: 0,
+        controllerFactory: exitFactory,
+        itemResolver: (_, _) => exitGate.future,
+      );
+      final initExit = exitModel.initialize();
+      await exitModel.releaseForExit();
+      exitGate.complete(_video('exit-1'));
+      await initExit;
+      expect(exitFactory.controllers, isEmpty);
+      exitModel.dispose();
+
+      final firstRetryGate = Completer<VideoItem>();
+      final secondRetryGate = Completer<VideoItem>();
+      var resolveCall = 0;
+      final retryFactory = _ConfigurableFactory();
+      final retryModel = PlayerViewModel(
+        items: [_video('retry-1')],
+        initialIndex: 0,
+        controllerFactory: retryFactory,
+        itemResolver: (_, item) {
+          resolveCall += 1;
+          return resolveCall == 1 ? firstRetryGate.future : secondRetryGate.future;
+        },
+      );
+      final firstInit = retryModel.initialize();
+      final secondInit = retryModel.retryCurrent();
+      firstRetryGate.complete(
+        VideoItem(
+          id: 'retry-1',
+          title: '旧租约',
+          coverUri: Uri.parse('https://example.com/old.jpg'),
+          streamUri: Uri.parse('https://download.quark.cn/old.mp4'),
+        ),
+      );
+      await firstInit;
+      expect(retryFactory.streamUri, isNull);
+
+      secondRetryGate.complete(
+        VideoItem(
+          id: 'retry-1',
+          title: '新租约',
+          coverUri: Uri.parse('https://example.com/new.jpg'),
+          streamUri: Uri.parse('https://download.quark.cn/new.mp4'),
+        ),
+      );
+      await secondInit;
+      expect(retryFactory.streamUri, Uri.parse('https://download.quark.cn/new.mp4'));
+      retryModel.dispose();
+    });
+
+    test('快速切页后已作废的租约不入缓存，回到原页重新获取新租约', () async {
+      final firstLeaseGate = Completer<VideoItem>();
+      final resolveCounts = <int, int>{};
+      final factory = _FakePlaybackControllerFactory();
+      final viewModel = PlayerViewModel(
+        items: [_video('0'), _video('1'), _video('2')],
+        initialIndex: 0,
+        controllerFactory: factory,
+        itemResolver: (index, item) {
+          resolveCounts[index] = (resolveCounts[index] ?? 0) + 1;
+          if (index == 0 && resolveCounts[0] == 1) {
+            return firstLeaseGate.future;
+          }
+          return Future<VideoItem>.value(item);
+        },
+      );
+
+      final firstInit = viewModel.initialize();
+      await viewModel.changePage(2);
+      firstLeaseGate.complete(_video('0-stale'));
+      await firstInit;
+
+      // 再次回到第 0 页时，必须重新触发租约解析而不是复用已作废的旧租约。
+      await viewModel.changePage(0);
+      expect(resolveCounts[0], 2);
+      viewModel.dispose();
+    });
+
+    test('华为独占视图切页并切回后，旧初始化超时不得污染新播放器状态', () async {
+      final slowFirstInit = Completer<void>();
+      var createCount = 0;
+      final viewModel = PlayerViewModel(
+        items: [_video('a'), _video('b')],
+        initialIndex: 0,
+        initializationTimeout: const Duration(milliseconds: 25),
+        controllerFactory: _DynamicPlaybackFactory(() {
+          createCount += 1;
+          return _FakePlaybackController(
+            playShouldFail: false,
+            playGate: null,
+            initializeGate: createCount == 1 ? slowFirstInit : null,
+            usesExclusiveVideoView: true,
+          );
+        }),
+      );
+
+      final firstInit = viewModel.initialize();
+      await Future<void>.delayed(Duration.zero);
+      await viewModel.changePage(1);
+      await viewModel.changePage(0);
+      // 等待超过首实例超时时间，确认旧实例超时被取消/忽略，不覆盖新实例播放态。
+      await Future<void>.delayed(const Duration(milliseconds: 45));
+      await firstInit;
+
+      expect(viewModel.currentErrorMessage, isNull);
+      expect(viewModel.currentController, isNotNull);
+      expect(viewModel.currentSnapshot.isPlaying, isTrue);
+      viewModel.dispose();
+    });
+
+    test('反复切回同一视频共享失败初始化时仅最新激活请求重试，不卡在准备态', () async {
+      final factory = _PreloadRetryFactory();
+      final viewModel = PlayerViewModel(
+        items: [_video('1'), _video('2')],
+        initialIndex: 0,
+        controllerFactory: factory,
+      );
+
+      await viewModel.initialize();
+      await Future<void>.delayed(Duration.zero);
+
+      final firstSwitch = viewModel.changePage(1);
+      await Future<void>.delayed(Duration.zero);
+      await viewModel.changePage(0);
+      final secondSwitch = viewModel.changePage(1);
+      await Future<void>.delayed(Duration.zero);
+
+      factory.firstPreloadGate.completeError(StateError('预加载失败'));
+      await Future.wait([firstSwitch, secondSwitch]);
+
+      expect(factory.secondVideoCreateCount, 2);
+      expect(viewModel.currentController, isNotNull);
+      expect(viewModel.currentSnapshot.isPlaying, isTrue);
+      expect(viewModel.currentErrorMessage, isNull);
+      viewModel.dispose();
+    });
+
+    test('前台控制器初始化期间快速滑出邻域时立即释放旧实例', () async {
+      final slowFirstInit = Completer<void>();
+      final controllers = <_FakePlaybackController>[];
+      final viewModel = PlayerViewModel(
+        items: [_video('0'), _video('1'), _video('2')],
+        initialIndex: 0,
+        controllerFactory: _DynamicPlaybackFactory(() {
+          final isFirst = controllers.isEmpty;
+          final controller = _FakePlaybackController(
+            playShouldFail: false,
+            playGate: null,
+            initializeGate: isFirst ? slowFirstInit : null,
+          );
+          controllers.add(controller);
+          return controller;
+        }),
+      );
+
+      final init0 = viewModel.initialize();
+      await Future<void>.delayed(Duration.zero);
+      await viewModel.changePage(2);
+      await init0;
+
+      expect(controllers.first.wasDisposed, isTrue);
+      expect(viewModel.controllerAt(0), isNull);
+      expect(viewModel.currentIndex, 2);
+      expect(viewModel.currentSnapshot.isPlaying, isTrue);
+      viewModel.dispose();
+    });
   });
 }
 
@@ -375,7 +543,6 @@ VideoItem _video(String id) {
     title: '视频 $id',
     coverUri: Uri.parse('https://example.com/$id.jpg'),
     streamUri: Uri.parse('https://example.com/$id.mp4'),
-    hlsUri: Uri.parse('https://example.com/$id/index.m3u8'),
   );
 }
 
@@ -392,11 +559,9 @@ class _FakePlaybackControllerFactory implements PlaybackControllerFactory {
   final Completer<void>? initializeGate;
   final bool usesExclusiveVideoView;
   final List<_FakePlaybackController> controllers = [];
-  final List<Uri?> hlsUris = [];
 
   @override
-  PlaybackController create(Uri streamUri, {Uri? hlsUri}) {
-    hlsUris.add(hlsUri);
+  PlaybackController create(Uri streamUri) {
     final controller = _FakePlaybackController(
       playShouldFail: playShouldFail,
       playGate: playGate,
@@ -413,7 +578,7 @@ class _PreloadRetryFactory implements PlaybackControllerFactory {
   int secondVideoCreateCount = 0;
 
   @override
-  PlaybackController create(Uri streamUri, {Uri? hlsUri}) {
+  PlaybackController create(Uri streamUri) {
     final isSecondVideo = streamUri.path.endsWith('/2.mp4');
     if (isSecondVideo) {
       secondVideoCreateCount++;
@@ -547,7 +712,7 @@ class _DynamicPlaybackFactory implements PlaybackControllerFactory {
   final PlaybackController Function() createController;
 
   @override
-  PlaybackController create(Uri streamUri, {Uri? hlsUri}) => createController();
+  PlaybackController create(Uri streamUri) => createController();
 }
 
 class _ConfigurableFactory implements ConfigurablePlaybackControllerFactory {
@@ -556,14 +721,13 @@ class _ConfigurableFactory implements ConfigurablePlaybackControllerFactory {
   Uri? fallbackStreamUri;
 
   @override
-  PlaybackController create(Uri streamUri, {Uri? hlsUri}) {
+  PlaybackController create(Uri streamUri) {
     throw StateError('应调用可配置工厂');
   }
 
   @override
   PlaybackController createWithOptions(
     Uri streamUri, {
-    Uri? hlsUri,
     Map<String, String> httpHeaders = const <String, String>{},
     int? sourceLengthBytes,
     Uri? fallbackStreamUri,

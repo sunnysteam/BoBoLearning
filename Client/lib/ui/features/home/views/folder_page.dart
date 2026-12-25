@@ -1,6 +1,10 @@
+import 'package:bobo_learning/domain/models/favorite_item.dart';
 import 'package:bobo_learning/domain/models/video_item.dart';
+import 'package:bobo_learning/domain/repositories/video_repository.dart';
 import 'package:bobo_learning/ui/core/app_theme.dart';
 import 'package:bobo_learning/ui/core/playful_backdrop.dart';
+import 'package:bobo_learning/ui/features/cloud/services/cloud_video_item.dart';
+import 'package:bobo_learning/ui/features/comments/widgets/comments_scope.dart';
 import 'package:bobo_learning/ui/features/home/widgets/video_card.dart';
 import 'package:bobo_learning/ui/features/player/services/playback_controller.dart';
 import 'package:bobo_learning/ui/features/player/view_models/player_view_model.dart';
@@ -13,22 +17,54 @@ class FolderPage extends StatelessWidget {
     required this.folderName,
     required List<VideoItem> items,
     required this.playbackControllerFactory,
+    this.videoRepository,
     super.key,
   }) : items = List.unmodifiable(items);
 
   final String folderName;
   final List<VideoItem> items;
   final PlaybackControllerFactory playbackControllerFactory;
+  final VideoRepository? videoRepository;
 
   Future<void> _openPlayer(BuildContext context, int index) async {
+    final comments = CommentsScope.maybeOf(context);
+    if (comments != null && items.isNotEmpty) {
+      final start = (index - 2).clamp(0, items.length - 1);
+      final end = (index + 2).clamp(0, items.length - 1);
+      for (var itemIndex = start; itemIndex <= end; itemIndex += 1) {
+        final video = items[itemIndex];
+        if (video.commentCount > 0) {
+          comments
+              .thread(
+                FavoriteRef(
+                  category: FavoriteCategory.earlyLearning,
+                  source: video.source,
+                  mediaId: video.id,
+                ),
+              )
+              .seedCount(video.commentCount);
+        }
+      }
+    }
+    final repository = videoRepository;
     final viewModel = PlayerViewModel(
-      items: items,
+      items: items.map(createEarlyLearningVideoItem).toList(growable: false),
       initialIndex: index,
       controllerFactory: playbackControllerFactory,
+      itemResolver: repository == null
+          ? null
+          : (itemIndex, _) => resolveEarlyLearningVideoItem(items[itemIndex], repository),
+      initializationTimeout: const Duration(seconds: 45),
     );
-    await Navigator.of(
-      context,
-    ).push<void>(MaterialPageRoute<void>(builder: (_) => PlayerPage(viewModel: viewModel)));
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => PlayerPage(
+          viewModel: viewModel,
+          favoriteCategory: FavoriteCategory.earlyLearning,
+          favoriteSource: items[index].source,
+        ),
+      ),
+    );
   }
 
   @override

@@ -28,12 +28,16 @@ class PlayerViewModel extends ChangeNotifier {
   final Duration initializationTimeout;
   final Map<int, PlaybackController> _controllers = {};
   final Map<int, Future<void>> _initializations = {};
+  final Map<int, VoidCallback> _cancelInitializations = {};
   final Map<int, String> _initializationErrors = {};
   final Map<int, VideoItem> _resolvedItems = {};
   final Map<int, Future<VideoItem>> _itemResolutions = {};
+  final Map<int, int> _itemResolveVersions = {};
 
   int _currentIndex;
   int _activationVersion = 0;
+  int _lifecycleGeneration = 0;
+  bool _releasedForExit = false;
   bool _isAutoPlayPending = false;
   bool _requiresUserPlay = false;
   bool _isMutedForAutoPlay = false;
@@ -155,6 +159,7 @@ class PlayerViewModel extends ChangeNotifier {
     _initializations.remove(_currentIndex);
     _resolvedItems.remove(_currentIndex);
     _itemResolutions.remove(_currentIndex);
+    _itemResolveVersions[_currentIndex] = (_itemResolveVersions[_currentIndex] ?? 0) + 1;
     old?.dispose();
     _initializationErrors.remove(_currentIndex);
     _requiresUserPlay = false;
@@ -167,17 +172,25 @@ class PlayerViewModel extends ChangeNotifier {
     if (_disposed) {
       return;
     }
+    _releasedForExit = true;
+    _lifecycleGeneration++;
     _activationVersion++;
     _isAutoPlayPending = false;
     _requiresUserPlay = false;
     _isMutedForAutoPlay = false;
     _resumeAfterSeek = false;
     final controllers = _controllers.values.toList(growable: false);
+    final cancellations = _cancelInitializations.values.toList(growable: false);
+    _cancelInitializations.clear();
+    for (final cancel in cancellations) {
+      cancel();
+    }
     _controllers.clear();
     _initializations.clear();
     _initializationErrors.clear();
     _resolvedItems.clear();
     _itemResolutions.clear();
+    _itemResolveVersions.clear();
     _notify();
     await Future.wait(controllers.map((controller) => controller.release()));
   }
@@ -209,8 +222,12 @@ class PlayerViewModel extends ChangeNotifier {
         _notify();
       }
       _pruneControllers();
-      final controller = await _ensureInitialized(index, retryFailedPreload: true);
-      if (_disposed || version != _activationVersion || index != _currentIndex) {
+      final controller = await _ensureInitialized(
+        index,
+        retryFailedPreload: true,
+        expectedActivationVersion: version,
+      );
+      if (_disposed || _releasedForExit || version != _activationVersion || index != _currentIndex) {
         return;
       }
       if (autoPlay) {
@@ -236,22 +253,35 @@ class PlayerViewModel extends ChangeNotifier {
   Future<PlaybackController> _ensureInitialized(
     int index, {
     bool retryFailedPreload = false,
+    int? expectedActivationVersion,
   }) async {
+    final lifecycleGeneration = _lifecycleGeneration;
+    final resolveVersion = _itemResolveVersions[index] ?? 0;
     final item = await _resolveItem(index);
-    if (_disposed) {
-      throw StateError('播放器已释放，无法继续初始化');
+    final isStaleActivation =
+        expectedActivationVersion != null && expectedActivationVersion != _activationVersion;
+    final isStalePreload = expectedActivationVersion == null && !_isAdjacent(index);
+    if (_disposed ||
+        _releasedForExit ||
+        lifecycleGeneration != _lifecycleGeneration ||
+        (_itemResolveVersions[index] ?? 0) != resolveVersion ||
+        isStaleActivation ||
+        isStalePreload) {
+      throw StateError('播放器已释放或已切换，取消过期的初始化请求');
+    }
+    if (itemResolver != null) {
+      _resolvedItems[index] = item;
     }
     final controller = _controllers.putIfAbsent(index, () {
       final created = switch (_controllerFactory) {
         ConfigurablePlaybackControllerFactory configurable => configurable.createWithOptions(
           item.streamUri,
-          hlsUri: item.hlsUri,
           httpHeaders: item.httpHeaders,
           sourceLengthBytes: item.streamLengthBytes,
           fallbackStreamUri: item.fallbackStreamUri,
           fallbackHttpHeaders: item.fallbackHttpHeaders,
         ),
-        _ => _controllerFactory.create(item.streamUri, hlsUri: item.hlsUri),
+        _ => _controllerFactory.create(item.streamUri),
       };
       created.setPoster(item.coverUri);
       _notify();
@@ -269,45 +299,70 @@ class PlayerViewModel extends ChangeNotifier {
       } on Object {
         if (!retryFailedPreload ||
             _disposed ||
+            _releasedForExit ||
             index != _currentIndex ||
+            (expectedActivationVersion != null && expectedActivationVersion != _activationVersion) ||
             !identical(_controllers[index], controller)) {
           rethrow;
         }
         // 切页撞上后台预加载失败时丢弃旧实例，只自动重试一次。
         _disposeController(index);
-        return _ensureInitialized(index);
+        return _ensureInitialized(index, expectedActivationVersion: expectedActivationVersion);
       }
     }
 
     _initializationErrors.remove(index);
-    final initialization = _initializeWithProgressTimeout(controller);
+    final initialization = _initializeWithProgressTimeout(index, controller);
     _initializations[index] = initialization;
+    bool isCurrentInitialization() =>
+        !_disposed &&
+        !_releasedForExit &&
+        identical(_controllers[index], controller) &&
+        identical(_initializations[index], initialization);
     try {
       await initialization;
+      if (!isCurrentInitialization()) {
+        throw StateError('播放器实例已替换，丢弃过期初始化结果');
+      }
+      if (!_isAdjacent(index) || (index != _currentIndex && controller.usesExclusiveVideoView)) {
+        _disposeControllerIfSame(index, controller);
+        throw StateError('播放器已离开有效范围或转为独占视图，释放过期实例');
+      }
       return controller;
     } on TimeoutException {
-      if (identical(_controllers[index], controller)) {
+      if (isCurrentInitialization()) {
         _controllers.remove(index)?.dispose();
+        _initializationErrors[index] = '视频加载超时，请检查网络后重新加载';
+        _notify();
       }
-      _initializationErrors[index] = '视频加载超时，请检查网络后重新加载';
-      _notify();
       rethrow;
     } on Object {
-      _initializationErrors.putIfAbsent(index, () => '视频加载失败，请检查网络后重新加载');
-      _notify();
+      if (isCurrentInitialization()) {
+        _initializationErrors.putIfAbsent(index, () => '视频加载失败，请检查网络后重新加载');
+        _notify();
+      }
       rethrow;
     } finally {
-      _initializations.remove(index);
+      if (identical(_initializations[index], initialization)) {
+        _initializations.remove(index);
+      }
     }
   }
 
   /// 超时只统计连续没有新媒体字节的时间。大视频即使总准备时长超过阈值，只要
   /// 分片仍在抵达就继续等待；真正卡死时则及时释放底层控制器，避免晚到的初始化
   /// 结果重新挂回已经离开的页面。
-  Future<void> _initializeWithProgressTimeout(PlaybackController controller) {
+  Future<void> _initializeWithProgressTimeout(int index, PlaybackController controller) {
     final completer = Completer<void>();
     Timer? quietTimer;
     var revision = controller.loadingProgressRevision;
+
+    void cancelInitialization() {
+      quietTimer?.cancel();
+      if (!completer.isCompleted) {
+        completer.completeError(StateError('播放器初始化已取消'));
+      }
+    }
 
     void armQuietTimer() {
       quietTimer?.cancel();
@@ -327,6 +382,8 @@ class PlayerViewModel extends ChangeNotifier {
       armQuietTimer();
     }
 
+    _cancelInitializations[index]?.call();
+    _cancelInitializations[index] = cancelInitialization;
     controller.addListener(handleControllerProgress);
     armQuietTimer();
     Future<void>.sync(controller.initialize).then(
@@ -343,6 +400,9 @@ class PlayerViewModel extends ChangeNotifier {
     );
     return completer.future.whenComplete(() {
       quietTimer?.cancel();
+      if (identical(_cancelInitializations[index], cancelInitialization)) {
+        _cancelInitializations.remove(index);
+      }
       controller.removeListener(handleControllerProgress);
     });
   }
@@ -363,11 +423,7 @@ class PlayerViewModel extends ChangeNotifier {
     final resolution = resolver(index, items[index]);
     _itemResolutions[index] = resolution;
     try {
-      final resolved = await resolution;
-      if (!_disposed && identical(_itemResolutions[index], resolution)) {
-        _resolvedItems[index] = resolved;
-      }
-      return resolved;
+      return await resolution;
     } finally {
       if (identical(_itemResolutions[index], resolution)) {
         _itemResolutions.remove(index);
@@ -417,19 +473,32 @@ class PlayerViewModel extends ChangeNotifier {
   bool _isAdjacent(int index) => (index - _currentIndex).abs() <= 1;
 
   void _pruneControllers() {
-    final indexes = _controllers.keys.toList(growable: false);
+    final indexes = <int>{
+      ..._controllers.keys,
+      ..._initializations.keys,
+      ..._resolvedItems.keys,
+      ..._itemResolutions.keys,
+    };
     for (final index in indexes) {
-      if (!_isAdjacent(index) && !_initializations.containsKey(index)) {
+      if (!_isAdjacent(index)) {
         _disposeController(index);
       }
     }
   }
 
+  void _disposeControllerIfSame(int index, PlaybackController controller) {
+    if (identical(_controllers[index], controller)) {
+      _disposeController(index);
+    }
+  }
+
   void _disposeController(int index) {
+    _cancelInitializations.remove(index)?.call();
     _initializations.remove(index);
     _initializationErrors.remove(index);
     _resolvedItems.remove(index);
     _itemResolutions.remove(index);
+    _itemResolveVersions[index] = (_itemResolveVersions[index] ?? 0) + 1;
     _controllers.remove(index)?.dispose();
   }
 
@@ -442,7 +511,13 @@ class PlayerViewModel extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _lifecycleGeneration++;
     _activationVersion++;
+    final cancellations = _cancelInitializations.values.toList(growable: false);
+    _cancelInitializations.clear();
+    for (final cancel in cancellations) {
+      cancel();
+    }
     for (final controller in _controllers.values) {
       controller.dispose();
     }
@@ -451,6 +526,7 @@ class PlayerViewModel extends ChangeNotifier {
     _initializationErrors.clear();
     _resolvedItems.clear();
     _itemResolutions.clear();
+    _itemResolveVersions.clear();
     super.dispose();
   }
 }

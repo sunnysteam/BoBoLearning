@@ -1,6 +1,6 @@
 pub(crate) mod cloud_filename;
 
-use std::{path::PathBuf, sync::Arc};
+use std::path::PathBuf;
 
 use axum::{
     Extension, Json, Router,
@@ -23,12 +23,8 @@ use tower::ServiceExt;
 use tower_http::{cors::CorsLayer, services::ServeFile};
 
 use crate::auth::{AuthService, AuthenticatedUser};
-use crate::cloud::{
-    CloudContentResponse, CloudMediaKind, CloudSource, CloudSourceError, ConditionalHeaders,
-};
-use crate::discovery::{CatalogStore, VideoEntry};
+use crate::cloud::{CloudContentResponse, CloudSource, CloudSourceError, ConditionalHeaders};
 use crate::favorites::{FavoriteCategory, FavoriteRecord};
-use crate::hls::HlsManager;
 use crate::quark::QuarkCloudError;
 use crate::update::UpdateManifest;
 use tracing::warn;
@@ -36,8 +32,6 @@ use tracing::warn;
 /// Axum 共享状态。
 #[derive(Clone)]
 pub struct AppState {
-    pub catalog: CatalogStore,
-    pub hls: HlsManager,
     pub update_dir: PathBuf,
     pub cloud: Option<CloudSource>,
     pub auth: AuthService,
@@ -50,20 +44,25 @@ struct HealthResponse {
 }
 
 #[derive(Serialize)]
-struct VideoListResponse {
-    items: Vec<VideoResponse>,
+struct VideoListResponse<'a> {
+    items: Vec<VideoResponse<'a>>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct VideoResponse {
-    id: String,
-    title: String,
-    folder_path: String,
+struct VideoResponse<'a> {
+    id: &'a str,
+    source: &'static str,
+    title: &'a str,
+    folder_path: &'a str,
     cover_url: String,
     stream_url: String,
-    hls_url: Option<String>,
-    hls_status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    edge_stream_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    android_direct_lease_url: Option<String>,
+    favorite_count: i64,
+    comment_count: i64,
 }
 
 #[derive(Serialize)]
@@ -199,10 +198,7 @@ pub fn build_router(state: AppState) -> Router {
         })
     };
     let protected_api = Router::new()
-        .route("/videos", get(list_videos))
-        .route("/videos/{id}/cover", get(serve_cover))
-        .route("/videos/{id}/stream", get(serve_stream))
-        .route("/videos/{id}/hls/{version}/{file}", get(serve_hls_asset))
+        .route_service("/videos", cloud_route(get(list_videos)))
         .route_service("/cloud/videos", cloud_route(get(list_cloud_videos)))
         .route_service("/cloud/photos", cloud_route(get(list_cloud_photos)))
         .route_service(
@@ -405,23 +401,27 @@ async fn list_favorites(
             );
         }
     };
-    let catalog = state.catalog.snapshot().await;
+    let catalog = if let Some(cloud) = &state.cloud
+        && records.iter().any(|record| record.source == "quark")
+    {
+        match cloud.catalog_snapshot().await {
+            Ok((_, snapshot)) => Some(snapshot),
+            Err(error) => return cloud_error_response(error),
+        }
+    } else {
+        None
+    };
     let items: Vec<_> = records
         .into_iter()
+        .filter(|record| record.source != "local")
         .map(|record| {
-            let available = match record.category {
-                FavoriteCategory::EarlyLearning => catalog.find(&record.media_id).is_some(),
-                _ => state
-                    .cloud
+            let (scope, kind) = record.category.media_target();
+            let available = record.source == "quark"
+                && catalog
                     .as_ref()
-                    .is_some_and(|cloud| cloud_source_key(cloud) == record.source),
-            };
-            let cover_url = available.then(|| match record.category {
-                FavoriteCategory::EarlyLearning => {
-                    format!("/api/v1/videos/{}/cover", record.media_id)
-                }
-                _ => format!("/api/v1/cloud/media/{}/thumbnail", record.media_id),
-            });
+                    .is_some_and(|snapshot| snapshot.find(&record.media_id, scope, kind).is_some());
+            let cover_url =
+                available.then(|| format!("/api/v1/cloud/media/{}/thumbnail", record.media_id));
             FavoriteResponse {
                 record,
                 cover_url,
@@ -441,10 +441,10 @@ async fn set_favorite(
     Extension(session): Extension<RequestSession>,
     Json(input): Json<SetFavoriteRequest>,
 ) -> Response {
-    let source_valid = match input.category {
-        FavoriteCategory::EarlyLearning => input.source == "local",
-        _ => input.source == "quark" || (!input.is_favorite && input.source == "baidu"),
-    };
+    let source_valid = input.source == "quark"
+        || (!input.is_favorite
+            && input.source == "baidu"
+            && input.category != FavoriteCategory::EarlyLearning);
     if !source_valid
         || input.media_id.is_empty()
         || input.media_id.len() > 128
@@ -461,47 +461,23 @@ async fn set_favorite(
     }
     // 添加时验证真实资源；取消时不依赖资源仍存在，已下架的收藏也可清理。
     let title = if input.is_favorite {
-        match input.category {
-            FavoriteCategory::EarlyLearning => {
-                let Some(entry) = state.catalog.snapshot().await.find(&input.media_id) else {
-                    return error_response(
-                        StatusCode::NOT_FOUND,
-                        "media_not_found",
-                        "内容已不存在，无法加入收藏",
-                    );
-                };
-                Some(entry.title.clone())
+        let Some(cloud) = &state.cloud else {
+            return error_response(
+                StatusCode::CONFLICT,
+                "source_changed",
+                "内容来源已变化，请刷新列表后重试",
+            );
+        };
+        match input.category.find_title(cloud, &input.media_id).await {
+            Ok(Some(title)) => Some(title),
+            Ok(None) => {
+                return error_response(
+                    StatusCode::NOT_FOUND,
+                    "media_not_found",
+                    "内容已不存在，无法加入收藏",
+                );
             }
-            category => {
-                let Some(cloud) = state
-                    .cloud
-                    .as_ref()
-                    .filter(|cloud| cloud_source_key(cloud) == input.source)
-                else {
-                    return error_response(
-                        StatusCode::CONFLICT,
-                        "source_changed",
-                        "内容来源已变化，请刷新列表后重试",
-                    );
-                };
-                let kind = if category == FavoriteCategory::CloudVideo {
-                    CloudMediaKind::Video
-                } else {
-                    CloudMediaKind::Photo
-                };
-                let entry = match cloud.find_media(kind, &input.media_id).await {
-                    Ok(entry) => entry,
-                    Err(error) => return cloud_error_response(error),
-                };
-                let Some(entry) = entry else {
-                    return error_response(
-                        StatusCode::NOT_FOUND,
-                        "media_not_found",
-                        "内容已不存在，无法加入收藏",
-                    );
-                };
-                Some(entry.file_name)
-            }
+            Err(error) => return cloud_error_response(error),
         }
     } else {
         None
@@ -626,40 +602,16 @@ impl From<AuthenticatedUser> for UserResponse {
     }
 }
 
-async fn list_videos(State(state): State<AppState>) -> Json<VideoListResponse> {
-    let snapshot = state.catalog.snapshot().await;
-    let mut items = Vec::with_capacity(snapshot.len());
-    for entry in snapshot.entries() {
-        let hls = state.hls.snapshot(&entry.id).await;
-        let hls_url = hls
-            .version
-            .map(|version| format!("/api/v1/videos/{}/hls/{version}/index.m3u8", entry.id));
-        let stream_url = if entry.is_incoming() {
-            format!("/api/v1/videos/{}/stream", entry.id)
-        } else {
-            hls_url
-                .clone()
-                .unwrap_or_else(|| format!("/api/v1/videos/{}/stream", entry.id))
-        };
-        items.push(VideoResponse {
-            id: entry.id.clone(),
-            title: entry.title.clone(),
-            folder_path: entry.folder_path.clone(),
-            cover_url: format!("/api/v1/videos/{}/cover", entry.id),
-            stream_url,
-            hls_url,
-            hls_status: hls.status.as_str(),
-        });
-    }
-    Json(VideoListResponse { items })
+async fn list_videos(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    list_cloud_media(state, FavoriteCategory::EarlyLearning, &headers).await
 }
 
 async fn list_cloud_videos(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    list_cloud_media(state, CloudMediaKind::Video, &headers).await
+    list_cloud_media(state, FavoriteCategory::CloudVideo, &headers).await
 }
 
 async fn list_cloud_photos(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    list_cloud_media(state, CloudMediaKind::Photo, &headers).await
+    list_cloud_media(state, FavoriteCategory::CloudPhoto, &headers).await
 }
 
 fn if_none_match_matches(header_value: &str, current_etag: &str) -> bool {
@@ -697,7 +649,11 @@ fn cloud_list_response(response: impl IntoResponse, etag: Option<String>) -> Res
     }
 }
 
-async fn list_cloud_media(state: AppState, kind: CloudMediaKind, headers: &HeaderMap) -> Response {
+async fn list_cloud_media(
+    state: AppState,
+    category: FavoriteCategory,
+    headers: &HeaderMap,
+) -> Response {
     let Some(cloud) = state.cloud else {
         return cloud_disabled();
     };
@@ -708,11 +664,15 @@ async fn list_cloud_media(state: AppState, kind: CloudMediaKind, headers: &Heade
         Ok(value) => value,
         Err(error) => return cloud_error_response(error),
     };
+    let prefix = match category {
+        FavoriteCategory::EarlyLearning => "early-learning",
+        FavoriteCategory::CloudVideo => "cloud-video",
+        FavoriteCategory::CloudPhoto => "cloud-photo",
+    };
     let mut before = state.auth.engagement_version();
     let make_tag = |version| {
         format!(
-            r#"W/"cloud-{}-{nonce}-{}-{version}-{}-{}""#,
-            kind.as_str(),
+            r#"W/"{prefix}-{nonce}-{}-{version}-{}-{}""#,
             snapshot.generation,
             u8::from(supports_edge),
             u8::from(supports_android_direct)
@@ -729,10 +689,6 @@ async fn list_cloud_media(state: AppState, kind: CloudMediaKind, headers: &Heade
     }
 
     let source = cloud_source_key(&cloud);
-    let (category, entries) = match kind {
-        CloudMediaKind::Video => (FavoriteCategory::CloudVideo, &snapshot.videos),
-        CloudMediaKind::Photo => (FavoriteCategory::CloudPhoto, &snapshot.photos),
-    };
     // 互动数据只由本服务写入。与写入交错时最多重读一次，仍不稳定则不缓存。
     let mut retried = false;
     let (engagement, etag) = loop {
@@ -749,6 +705,35 @@ async fn list_cloud_media(state: AppState, kind: CloudMediaKind, headers: &Heade
                 break (Default::default(), None);
             }
         }
+    };
+    let entries = match category {
+        FavoriteCategory::EarlyLearning => {
+            let items = snapshot
+                .early_learning_videos
+                .iter()
+                .map(|entry| {
+                    let id = entry.item.id.as_str();
+                    let counts = engagement.get(id).copied().unwrap_or_default();
+                    VideoResponse {
+                        id,
+                        source,
+                        title: &entry.title,
+                        folder_path: &entry.folder_path,
+                        cover_url: format!("/api/v1/cloud/media/{id}/thumbnail"),
+                        stream_url: format!("/api/v1/cloud/media/{id}/content"),
+                        edge_stream_url: supports_edge
+                            .then(|| format!("/api/v1/cloud/media/{id}/direct")),
+                        android_direct_lease_url: supports_android_direct
+                            .then(|| format!("/api/v1/cloud/media/{id}/android-direct-lease")),
+                        favorite_count: counts.favorite_count,
+                        comment_count: counts.comment_count,
+                    }
+                })
+                .collect();
+            return cloud_list_response(Json(VideoListResponse { items }), etag);
+        }
+        FavoriteCategory::CloudVideo => &snapshot.videos,
+        FavoriteCategory::CloudPhoto => &snapshot.photos,
     };
     let items = entries
         .iter()
@@ -1032,73 +1017,6 @@ fn proxy_cloud_content_response(content: CloudContentResponse) -> Response {
     }
 }
 
-async fn serve_cover(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    request: Request,
-) -> Response {
-    let Some(entry) = find_entry(&state, &id).await else {
-        return video_not_found();
-    };
-    let cover_path = state
-        .hls
-        .resolve_cover_path(&id)
-        .await
-        .unwrap_or_else(|| entry.cover_path.clone());
-    serve_file(cover_path, request, "private, max-age=3600").await
-}
-
-async fn serve_stream(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    request: Request,
-) -> Response {
-    let Some(entry) = find_entry(&state, &id).await else {
-        return video_not_found();
-    };
-    if let Some(video_path) = entry.video_path.clone()
-        && video_path.is_file()
-    {
-        let mut response = serve_file(video_path, request, "private, max-age=600").await;
-        // 让多层 Nginx 立即转发视频字节，避免旧版 HTTP/2 代理先缓冲大段 Range。
-        response.headers_mut().insert(
-            HeaderName::from_static("x-accel-buffering"),
-            HeaderValue::from_static("no"),
-        );
-        return response;
-    }
-
-    let hls = state.hls.snapshot(&id).await;
-    let version = hls.version.or_else(|| entry.published_hls_version.clone());
-    let Some(version) = version else {
-        return video_not_found();
-    };
-    Redirect::temporary(&format!("/api/v1/videos/{id}/hls/{version}/index.m3u8")).into_response()
-}
-
-async fn serve_hls_asset(
-    State(state): State<AppState>,
-    Path((id, version, file)): Path<(String, String, String)>,
-    request: Request,
-) -> Response {
-    if find_entry(&state, &id).await.is_none() {
-        return video_not_found();
-    }
-    let Some(path) = state.hls.resolve_asset_path(&id, &version, &file).await else {
-        return hls_asset_not_found();
-    };
-    let mut response = serve_file(path, request, "private, max-age=31536000, immutable").await;
-    let content_type = if file.ends_with(".m3u8") {
-        HeaderValue::from_static("application/vnd.apple.mpegurl")
-    } else if file.ends_with(".m4s") {
-        HeaderValue::from_static("video/iso.segment")
-    } else {
-        HeaderValue::from_static("video/mp4")
-    };
-    response.headers_mut().insert(CONTENT_TYPE, content_type);
-    response
-}
-
 async fn latest_update(State(state): State<AppState>) -> Response {
     match UpdateManifest::load(&state.update_dir).await {
         Ok(Some(manifest)) => {
@@ -1157,10 +1075,6 @@ async fn serve_update_package(
     response
 }
 
-async fn find_entry(state: &AppState, id: &str) -> Option<Arc<VideoEntry>> {
-    state.catalog.snapshot().await.find(id)
-}
-
 async fn serve_file(path: PathBuf, request: Request, cache_control: &'static str) -> Response {
     let response = match ServeFile::new(path).oneshot(request).await {
         Ok(response) => response.map(Body::new),
@@ -1175,18 +1089,6 @@ async fn serve_file(path: PathBuf, request: Request, cache_control: &'static str
 
 async fn api_not_found() -> Response {
     error_response(StatusCode::NOT_FOUND, "api_not_found", "没有找到这个接口")
-}
-
-fn video_not_found() -> Response {
-    error_response(StatusCode::NOT_FOUND, "video_not_found", "没有找到这个视频")
-}
-
-fn hls_asset_not_found() -> Response {
-    error_response(
-        StatusCode::NOT_FOUND,
-        "hls_asset_not_found",
-        "这个视频的流媒体资源还没有准备好",
-    )
 }
 
 fn update_not_found() -> Response {
@@ -1267,10 +1169,10 @@ pub(crate) mod tests {
     use futures_util::stream;
     use http_body_util::BodyExt;
     use tempfile::{TempDir, tempdir};
-    use tokio::sync::watch;
 
     use crate::auth::{AuthService, TEST_SESSION_TOKEN};
-    use crate::discovery::scan_media;
+    use crate::cloud::CloudMediaKind;
+    use crate::quark::{QuarkCatalogScope, QuarkCloud};
 
     use super::*;
 
@@ -1284,13 +1186,22 @@ pub(crate) mod tests {
         }
     }
 
-    fn test_app() -> (TempDir, Router, String) {
+    async fn early_app() -> (TempDir, Router) {
+        let cloud = QuarkCloud::with_cached_items_for_tests(vec![]).await;
+        cloud
+            .publish_video_for_tests(QuarkCatalogScope::EarlyLearning)
+            .await;
+        test_app_with_cloud(Some(CloudSource::Quark(cloud)))
+    }
+
+    fn test_app() -> (TempDir, Router) {
         test_app_with_cloud(None)
     }
 
     #[tokio::test]
     async fn 评论接口认证输入校验发送回复与计数() {
-        let (_root, app, id) = test_app();
+        let (_root, app) = early_app().await;
+        let id = "video";
         for path in ["/api/v1/comments", "/api/v1/comments/count"] {
             let response = app
                 .clone()
@@ -1304,7 +1215,7 @@ pub(crate) mod tests {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         }
-        let payload = serde_json::json!({"category":"early_learning","source":"local","mediaId":id,"content":"喜欢这个视频","requestId":"comment-0001"});
+        let payload = serde_json::json!({"category":"early_learning","source":"quark","mediaId":id,"content":"喜欢这个视频","requestId":"comment-0001"});
         let anon = app
             .clone()
             .oneshot(
@@ -1327,7 +1238,7 @@ pub(crate) mod tests {
             ),
             (
                 "source",
-                serde_json::json!("quark"),
+                serde_json::json!("local"),
                 StatusCode::BAD_REQUEST,
             ),
             (
@@ -1374,7 +1285,7 @@ pub(crate) mod tests {
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
         }
-        let reply = serde_json::json!({"category":"early_learning","source":"local","mediaId":id,"content":"我也是","parentId":1,"requestId":"comment-0002"});
+        let reply = serde_json::json!({"category":"early_learning","source":"quark","mediaId":id,"content":"我也是","parentId":1,"requestId":"comment-0002"});
         let response = app
             .clone()
             .oneshot(
@@ -1394,7 +1305,7 @@ pub(crate) mod tests {
                 .oneshot(
                     Request::builder()
                         .uri(format!(
-                            "/api/v1/{suffix}?category=early_learning&source=local&mediaId={id}"
+                            "/api/v1/{suffix}?category=early_learning&source=quark&mediaId={id}"
                         ))
                         .body(Body::empty())
                         .unwrap(),
@@ -1411,34 +1322,21 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn test_app_with_cloud(cloud: Option<CloudSource>) -> (TempDir, Router, String) {
+    pub(crate) fn test_app_with_cloud(cloud: Option<CloudSource>) -> (TempDir, Router) {
         let root = tempdir().expect("临时目录应创建成功");
         test_app_in(root, cloud)
     }
 
-    fn test_app_in(root: TempDir, cloud: Option<CloudSource>) -> (TempDir, Router, String) {
-        let media = root.path().join("media");
-        fs::create_dir_all(media.join("课程")).expect("媒体目录应创建成功");
-        fs::write(media.join("课程/颜色.mp4"), b"0123456789").expect("视频应写入成功");
-        fs::write(media.join("课程/颜色.png"), b"cover").expect("封面应写入成功");
-
-        let report = scan_media(&media).expect("媒体扫描应成功");
-        let id = report.catalog.entries()[0].id.clone();
+    fn test_app_in(root: TempDir, cloud: Option<CloudSource>) -> (TempDir, Router) {
         let updates = root.path().join("updates");
         fs::create_dir_all(&updates).expect("升级包目录应创建成功");
-        let (_stop_tx, stop_rx) = watch::channel(false);
-        let (hls, _worker) =
-            HlsManager::start(root.path().join("hls-cache"), "ffmpeg".into(), 4, stop_rx)
-                .expect("HLS 管理器应创建成功");
         let app = build_router(AppState {
-            catalog: CatalogStore::new(report.catalog),
-            hls,
             update_dir: updates,
             cloud,
             auth: AuthService::for_tests(root.path().join("auth.db")),
             cors_origins: vec![HeaderValue::from_static("http://localhost:5000")],
         });
-        (root, app, id)
+        (root, app)
     }
 
     async fn request_json(
@@ -1480,7 +1378,7 @@ pub(crate) mod tests {
             },
         ])
         .await;
-        let (_root, app, id) = test_app_in(root, Some(CloudSource::Quark(cloud)));
+        let (_root, app) = test_app_in(root, Some(CloudSource::Quark(cloud)));
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                 .unwrap(),
@@ -1489,7 +1387,7 @@ pub(crate) mod tests {
         db.execute(
             "INSERT INTO favorites(user_id,category,source,media_id,title,created_at)
              VALUES (1,'early_learning','local',?1,'颜色',3)",
-            [id],
+            ["legacy-local"],
         )
         .unwrap();
         let request = Request::builder()
@@ -1498,15 +1396,14 @@ pub(crate) mod tests {
             .unwrap();
         let json = request_json(&app, request, StatusCode::OK).await;
         let items = json["items"].as_array().unwrap();
-        assert_eq!(items.len(), 3);
-        assert_eq!(items[0]["source"], "local");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["source"], "quark");
         assert_eq!(items[0]["available"], true);
-        assert_eq!(items[1]["source"], "quark");
-        assert_eq!(items[1]["available"], true);
-        assert_eq!(items[2]["source"], "baidu");
-        assert_eq!(items[2]["title"], "旧视频");
-        assert_eq!(items[2]["available"], false);
-        assert_eq!(items[2].get("coverUrl"), Some(&serde_json::Value::Null));
+        assert_eq!(items[0]["coverUrl"], "/api/v1/cloud/media/123/thumbnail");
+        assert_eq!(items[1]["source"], "baidu");
+        assert_eq!(items[1]["title"], "旧视频");
+        assert_eq!(items[1]["available"], false);
+        assert_eq!(items[1].get("coverUrl"), Some(&serde_json::Value::Null));
 
         for _ in 0..2 {
             let request = Request::builder()
@@ -1529,7 +1426,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn 新增收藏区分无效百度来源与未启用的夸克() {
-        let (_root, app, _) = test_app();
+        let (_root, app) = test_app();
         for (source, status, code) in [
             ("baidu", StatusCode::BAD_REQUEST, "invalid_favorite"),
             ("quark", StatusCode::CONFLICT, "source_changed"),
@@ -1549,30 +1446,102 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn 评论列表计数和发送均拒绝百度来源() {
-        let (_root, app, _) = test_app();
-        for path in ["/api/v1/comments", "/api/v1/comments/count"] {
-            let request = Request::builder()
-                .uri(format!(
-                    "{path}?category=cloud_photo&source=baidu&mediaId=123"
-                ))
-                .body(Body::empty())
-                .unwrap();
-            let json = request_json(&app, request, StatusCode::BAD_REQUEST).await;
-            assert_eq!(json["error"]["code"], "invalid_comment_query");
+    async fn 评论拒绝旧来源且早教收藏新增与取消均拒绝旧来源() {
+        let (_root, app) = test_app();
+        for source in ["local", "baidu"] {
+            for category in ["early_learning", "cloud_video", "cloud_photo"] {
+                for path in ["/api/v1/comments", "/api/v1/comments/count"] {
+                    let request = Request::builder()
+                        .uri(format!(
+                            "{path}?category={category}&source={source}&mediaId=video"
+                        ))
+                        .body(Body::empty())
+                        .unwrap();
+                    let json = request_json(&app, request, StatusCode::BAD_REQUEST).await;
+                    assert_eq!(json["error"]["code"], "invalid_comment_query");
+                }
+                let payload = serde_json::json!({
+                    "category":category, "source":source, "mediaId":"video",
+                    "content":"一起看", "requestId":"comment-123"
+                });
+                let json = request_json(
+                    &app,
+                    post_json("comments", payload),
+                    StatusCode::BAD_REQUEST,
+                )
+                .await;
+                assert_eq!(json["error"]["code"], "invalid_comment");
+                if category == "early_learning" || source == "local" {
+                    for enabled in [true, false] {
+                        let payload = serde_json::json!({
+                            "category":category, "source":source, "mediaId":"video","isFavorite":enabled
+                        });
+                        let json = request_json(
+                            &app,
+                            post_json("favorites", payload),
+                            StatusCode::BAD_REQUEST,
+                        )
+                        .await;
+                        assert_eq!(json["error"]["code"], "invalid_favorite");
+                    }
+                }
+            }
         }
-        let payload = serde_json::json!({
-            "category":"cloud_photo", "source":"baidu", "mediaId":"123",
-            "content":"这张照片真好看", "requestId":"comment-123"
-        });
-        let request = Request::builder()
+    }
+
+    fn post_json(endpoint: &str, payload: serde_json::Value) -> axum::http::Request<Body> {
+        Request::builder()
             .method(Method::POST)
-            .uri("/api/v1/comments")
+            .uri(format!("/api/v1/{endpoint}"))
             .header(CONTENT_TYPE, "application/json")
             .body(Body::from(payload.to_string()))
-            .unwrap();
-        let json = request_json(&app, request, StatusCode::BAD_REQUEST).await;
-        assert_eq!(json["error"]["code"], "invalid_comment");
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn 早教跨根移动后旧收藏不可用且可以取消() {
+        let cloud = QuarkCloud::with_cached_items_for_tests(vec![]).await;
+        cloud
+            .publish_video_for_tests(QuarkCatalogScope::EarlyLearning)
+            .await;
+        let (_root, app) = test_app_with_cloud(Some(CloudSource::Quark(cloud.clone())));
+        let favorite = |enabled| {
+            post_json(
+                "favorites",
+                serde_json::json!({
+                    "category":"early_learning","source":"quark","mediaId":"video","isFavorite":enabled
+                }),
+            )
+        };
+        let list = || {
+            Request::builder()
+                .uri("/api/v1/favorites")
+                .body(Body::empty())
+                .unwrap()
+        };
+        request_json(&app, favorite(true), StatusCode::OK).await;
+        let before = request_json(&app, list(), StatusCode::OK).await;
+        assert_eq!(
+            before["items"][0]["coverUrl"],
+            "/api/v1/cloud/media/video/thumbnail"
+        );
+        assert_eq!(before["items"][0]["available"], true);
+        cloud
+            .publish_video_for_tests(QuarkCatalogScope::Cloud)
+            .await;
+        let after = request_json(&app, list(), StatusCode::OK).await;
+        assert_eq!(after["items"][0]["available"], false);
+        assert_eq!(
+            after["items"][0].get("coverUrl"),
+            Some(&serde_json::Value::Null)
+        );
+        let invalid = request_json(&app, favorite(true), StatusCode::NOT_FOUND).await;
+        assert_eq!(invalid["error"]["code"], "media_not_found");
+        request_json(&app, favorite(false), StatusCode::OK).await;
+        assert_eq!(
+            request_json(&app, list(), StatusCode::OK).await["items"],
+            serde_json::json!([])
+        );
     }
 
     #[tokio::test]
@@ -1587,12 +1556,57 @@ pub(crate) mod tests {
             },
         ])
         .await;
-        let (_root, app, _) = test_app_with_cloud(Some(CloudSource::Quark(cloud)));
-        let (_disabled_root, disabled, _) = test_app();
-        for (router, id, status, code) in [
-            (&app, "missing", StatusCode::NOT_FOUND, "media_not_found"),
-            (&app, "photo", StatusCode::NOT_FOUND, "media_not_found"),
-            (&disabled, "photo", StatusCode::CONFLICT, "source_changed"),
+        let (_root, app) = test_app_with_cloud(Some(CloudSource::Quark(cloud)));
+        let (_disabled_root, disabled) = test_app();
+        let (_early_root, early) = early_app().await;
+        let ordinary = QuarkCloud::with_cached_items_for_tests(vec![]).await;
+        ordinary
+            .publish_video_for_tests(QuarkCatalogScope::Cloud)
+            .await;
+        let (_cloud_root, normal) = test_app_with_cloud(Some(CloudSource::Quark(ordinary)));
+        for (router, category, id, status, code) in [
+            (
+                &early,
+                "cloud_video",
+                "video",
+                StatusCode::NOT_FOUND,
+                "media_not_found",
+            ),
+            (
+                &normal,
+                "early_learning",
+                "video",
+                StatusCode::NOT_FOUND,
+                "media_not_found",
+            ),
+            (
+                &disabled,
+                "early_learning",
+                "video",
+                StatusCode::CONFLICT,
+                "source_changed",
+            ),
+            (
+                &app,
+                "cloud_video",
+                "missing",
+                StatusCode::NOT_FOUND,
+                "media_not_found",
+            ),
+            (
+                &app,
+                "cloud_video",
+                "photo",
+                StatusCode::NOT_FOUND,
+                "media_not_found",
+            ),
+            (
+                &disabled,
+                "cloud_video",
+                "photo",
+                StatusCode::CONFLICT,
+                "source_changed",
+            ),
         ] {
             for (endpoint, mut payload) in [
                 ("favorites", serde_json::json!({"isFavorite":true})),
@@ -1601,14 +1615,19 @@ pub(crate) mod tests {
                     serde_json::json!({"content":"一起看","requestId":"check-media-id"}),
                 ),
             ] {
-                payload["category"] = "cloud_video".into();
+                payload["category"] = category.into();
                 payload["source"] = "quark".into();
                 payload["mediaId"] = id.into();
+                let request = post_json(endpoint, payload);
+                let json = request_json(router, request, status).await;
+                assert_eq!(json["error"]["code"], code);
+            }
+            for suffix in ["comments", "comments/count"] {
                 let request = Request::builder()
-                    .method(Method::POST)
-                    .uri(format!("/api/v1/{endpoint}"))
-                    .header(CONTENT_TYPE, "application/json")
-                    .body(Body::from(payload.to_string()))
+                    .uri(format!(
+                        "/api/v1/{suffix}?category={category}&source=quark&mediaId={id}"
+                    ))
+                    .body(Body::empty())
                     .unwrap();
                 let json = request_json(router, request, status).await;
                 assert_eq!(json["error"]["code"], code);
@@ -1635,7 +1654,7 @@ pub(crate) mod tests {
             },
         ])
         .await;
-        let (root, app, _) = test_app_with_cloud(Some(CloudSource::Quark(cloud)));
+        let (root, app) = test_app_with_cloud(Some(CloudSource::Quark(cloud)));
         for (category, id, status) in [
             ("cloud_video", "video", StatusCode::OK),
             ("cloud_photo", "photo", StatusCode::OK),
@@ -1734,10 +1753,70 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn 云端视频和照片列表的_get_与_head_命中后只保留缓存头() {
+    async fn 早教列表完整字段与弱标签支持_get_和_head() {
+        let (_root, app) = early_app().await;
+        let request = |method| {
+            Request::builder()
+                .method(method)
+                .uri("/api/v1/videos")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let response = app.clone().oneshot(request(Method::GET)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_cloud_cache(&response, "private, no-cache");
+        let tag = response.headers()[ETAG].clone();
+        assert!(tag.to_str().unwrap().starts_with(r#"W/"early-learning-"#));
+        assert!(tag.to_str().unwrap().ends_with("-2-1-0-1\""));
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({
+                "items":[{
+                    "id":"video","source":"quark","title":"颜色","folderPath":"课程/启蒙",
+                    "coverUrl":"/api/v1/cloud/media/video/thumbnail",
+                    "streamUrl":"/api/v1/cloud/media/video/content",
+                    "androidDirectLeaseUrl":"/api/v1/cloud/media/video/android-direct-lease",
+                    "favoriteCount":0,"commentCount":0
+                }]
+            })
+        );
+        let head = app.clone().oneshot(request(Method::HEAD)).await.unwrap();
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(head.headers()[ETAG], tag);
+        assert!(
+            head.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .is_empty()
+        );
+        let hit = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/videos")
+                    .header(
+                        IF_NONE_MATCH,
+                        tag.to_str().unwrap().strip_prefix("W/").unwrap(),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hit.status(), StatusCode::NOT_MODIFIED);
+    }
+
+    #[tokio::test]
+    async fn 三类列表的_get_与_head_命中后只保留缓存头() {
         let cloud = crate::quark::QuarkCloud::with_cached_items_for_tests(vec![]).await;
-        let (_root, app, _) = test_app_with_cloud(Some(CloudSource::Quark(cloud)));
-        for path in ["/api/v1/cloud/videos", "/api/v1/cloud/photos"] {
+        let (_root, app) = test_app_with_cloud(Some(CloudSource::Quark(cloud)));
+        for path in [
+            "/api/v1/videos",
+            "/api/v1/cloud/videos",
+            "/api/v1/cloud/photos",
+        ] {
             let initial = app
                 .clone()
                 .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
@@ -1779,7 +1858,7 @@ pub(crate) mod tests {
         let mut previous = String::new();
         for _ in 0..2 {
             let cloud = crate::quark::QuarkCloud::with_cached_items_for_tests(vec![]).await;
-            let (_root, app, _) = test_app_with_cloud(Some(CloudSource::Quark(cloud)));
+            let (_root, app) = test_app_with_cloud(Some(CloudSource::Quark(cloud)));
             let request = |tag: &str| {
                 Request::builder()
                     .uri("/api/v1/cloud/videos")
@@ -1842,7 +1921,7 @@ pub(crate) mod tests {
         })
         .collect();
         let cloud = crate::quark::QuarkCloud::with_cached_items_for_tests(entries).await;
-        let (_root, app, _) = test_app_with_cloud(Some(CloudSource::Quark(cloud)));
+        let (_root, app) = test_app_with_cloud(Some(CloudSource::Quark(cloud)));
 
         for (path, ids, original, display) in [
             (
@@ -1895,114 +1974,114 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn 云端列表返回真实互动计数且数据库读取失败时回退为零() {
-        let cloud = crate::quark::QuarkCloud::with_cached_items_for_tests(vec![
-            crate::cloud::CloudMediaItem {
-                id: "video".into(),
-                file_name: "视频.mp4".into(),
-                size_bytes: 10,
-                modified_at: 0,
-                kind: CloudMediaKind::Video,
-            },
-        ])
-        .await;
-        let (root, app, _) = test_app_with_cloud(Some(CloudSource::Quark(cloud)));
-
-        let list = |tag: &str| {
-            Request::builder()
-                .uri("/api/v1/cloud/videos")
-                .header(IF_NONE_MATCH, tag)
-                .body(Body::empty())
-                .unwrap()
-        };
-        let mut tag = app
-            .clone()
-            .oneshot(list("\"unknown\""))
-            .await
-            .unwrap()
-            .headers()[ETAG]
-            .clone();
-        let favorite = |enabled| {
-            serde_json::json!({
-                "category":"cloud_video", "source":"quark", "mediaId":"video", "isFavorite":enabled
-            })
-        };
-        let comment = serde_json::json!({
-            "category":"cloud_video", "source":"quark", "mediaId":"video", "content":"一起看", "requestId":"cloud-count-comment"
-        });
-        for (payload, expected) in [
-            (favorite(true), Some((1, 0))),
-            (favorite(true), None),
-            (favorite(false), Some((0, 0))),
-            (favorite(false), None),
-            (favorite(true), Some((1, 0))),
-            (comment.clone(), Some((1, 1))),
-            (comment, None),
+        for (category, path, scope) in [
+            (
+                "cloud_video",
+                "/api/v1/cloud/videos",
+                QuarkCatalogScope::Cloud,
+            ),
+            (
+                "early_learning",
+                "/api/v1/videos",
+                QuarkCatalogScope::EarlyLearning,
+            ),
         ] {
-            let endpoint = if payload.get("isFavorite").is_some() {
-                "/api/v1/favorites"
-            } else {
-                "/api/v1/comments"
+            let cloud = QuarkCloud::with_cached_items_for_tests(vec![]).await;
+            cloud.publish_video_for_tests(scope).await;
+            let (root, app) = test_app_with_cloud(Some(CloudSource::Quark(cloud)));
+            let list = |tag: &str| {
+                Request::builder()
+                    .uri(path)
+                    .header(IF_NONE_MATCH, tag)
+                    .body(Body::empty())
+                    .unwrap()
             };
-            let response = app
+            let mut tag = app
                 .clone()
-                .oneshot(
-                    Request::builder()
-                        .method(Method::POST)
-                        .uri(endpoint)
-                        .header(CONTENT_TYPE, "application/json")
-                        .body(Body::from(payload.to_string()))
-                        .unwrap(),
-                )
+                .oneshot(list("\"unknown\""))
+                .await
+                .unwrap()
+                .headers()[ETAG]
+                .clone();
+            let favorite = |enabled| {
+                serde_json::json!({
+                    "category":category, "source":"quark", "mediaId":"video", "isFavorite":enabled
+                })
+            };
+            let comment = serde_json::json!({
+                "category":category, "source":"quark", "mediaId":"video", "content":"一起看", "requestId":"cloud-count-comment"
+            });
+            for (payload, expected) in [
+                (favorite(true), Some((1, 0))),
+                (favorite(true), None),
+                (favorite(false), Some((0, 0))),
+                (favorite(false), None),
+                (favorite(true), Some((1, 0))),
+                (comment.clone(), Some((1, 1))),
+                (comment, None),
+            ] {
+                let endpoint = if payload.get("isFavorite").is_some() {
+                    "/api/v1/favorites"
+                } else {
+                    "/api/v1/comments"
+                };
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::POST)
+                            .uri(endpoint)
+                            .header(CONTENT_TYPE, "application/json")
+                            .body(Body::from(payload.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let response = app
+                    .clone()
+                    .oneshot(list(tag.to_str().unwrap()))
+                    .await
+                    .unwrap();
+                assert_cloud_cache(&response, "private, no-cache");
+                if let Some((favorites, comments)) = expected {
+                    assert_eq!(response.status(), StatusCode::OK);
+                    assert_ne!(tag, response.headers()[ETAG]);
+                    tag = response.headers()[ETAG].clone();
+                    let body: serde_json::Value = serde_json::from_slice(
+                        &response.into_body().collect().await.unwrap().to_bytes(),
+                    )
+                    .unwrap();
+                    assert_eq!(body["items"][0]["favoriteCount"], favorites);
+                    assert_eq!(body["items"][0]["commentCount"], comments);
+                } else {
+                    assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+                    assert_eq!(response.headers()[ETAG], tag);
+                }
+            }
+            crate::auth::open_connection(&root.path().join("auth.db"))
+                .unwrap()
+                .execute_batch("DROP TABLE comments")
+                .unwrap();
+            let response = app
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::OK);
-            let response = app
-                .clone()
-                .oneshot(list(tag.to_str().unwrap()))
-                .await
-                .unwrap();
-            assert_cloud_cache(&response, "private, no-cache");
-            if let Some((favorites, comments)) = expected {
-                assert_eq!(response.status(), StatusCode::OK);
-                assert_ne!(tag, response.headers()[ETAG]);
-                tag = response.headers()[ETAG].clone();
-                let body: serde_json::Value = serde_json::from_slice(
-                    &response.into_body().collect().await.unwrap().to_bytes(),
-                )
-                .unwrap();
-                assert_eq!(body["items"][0]["favoriteCount"], favorites);
-                assert_eq!(body["items"][0]["commentCount"], comments);
-            } else {
-                assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
-                assert_eq!(response.headers()[ETAG], tag);
-            }
+            assert_cloud_cache(&response, "no-store");
+            assert!(!response.headers().contains_key(ETAG));
+            let body: serde_json::Value =
+                serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(body["items"][0]["favoriteCount"], 0);
+            assert_eq!(body["items"][0]["commentCount"], 0);
         }
-        crate::auth::open_connection(&root.path().join("auth.db"))
-            .unwrap()
-            .execute_batch("DROP TABLE comments")
-            .unwrap();
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/cloud/videos")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_cloud_cache(&response, "no-store");
-        assert!(!response.headers().contains_key(ETAG));
-        let body: serde_json::Value =
-            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
-                .unwrap();
-        assert_eq!(body["items"][0]["favoriteCount"], 0);
-        assert_eq!(body["items"][0]["commentCount"], 0);
     }
 
     #[tokio::test]
     async fn 收藏接口认证校验幂等与取消闭环() {
-        let (_root, app, id) = test_app();
+        let (_root, app) = early_app().await;
+        let id = "video";
         for method in [Method::GET, Method::POST] {
             let response = app
                 .clone()
@@ -2017,26 +2096,26 @@ pub(crate) mod tests {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         }
-        let payload = serde_json::json!({"category":"early_learning", "source":"local", "mediaId":id, "isFavorite":true});
+        let payload = serde_json::json!({"category":"early_learning", "source":"quark", "mediaId":id, "isFavorite":true});
         for (value, status) in [
             (
-                serde_json::json!({"userId":2,"category":"early_learning","source":"local","mediaId":id,"isFavorite":true}),
+                serde_json::json!({"userId":2,"category":"early_learning","source":"quark","mediaId":id,"isFavorite":true}),
                 StatusCode::UNPROCESSABLE_ENTITY,
             ),
             (
-                serde_json::json!({"category":"invalid","source":"local","mediaId":id,"isFavorite":true}),
+                serde_json::json!({"category":"invalid","source":"quark","mediaId":id,"isFavorite":true}),
                 StatusCode::UNPROCESSABLE_ENTITY,
             ),
             (
-                serde_json::json!({"category":"early_learning","source":"quark","mediaId":id,"isFavorite":true}),
+                serde_json::json!({"category":"early_learning","source":"baidu","mediaId":id,"isFavorite":true}),
                 StatusCode::BAD_REQUEST,
             ),
             (
-                serde_json::json!({"category":"early_learning","source":"local","mediaId":"../x","isFavorite":true}),
+                serde_json::json!({"category":"early_learning","source":"quark","mediaId":"../x","isFavorite":true}),
                 StatusCode::BAD_REQUEST,
             ),
             (
-                serde_json::json!({"category":"early_learning","source":"local","mediaId":"missing","isFavorite":true}),
+                serde_json::json!({"category":"early_learning","source":"quark","mediaId":"missing","isFavorite":true}),
                 StatusCode::NOT_FOUND,
             ),
             (payload.clone(), StatusCode::OK),
@@ -2074,8 +2153,8 @@ pub(crate) mod tests {
         assert_eq!(json["items"].as_array().unwrap().len(), 1);
         assert_eq!(json["items"][0]["title"], "颜色");
         assert_eq!(json["items"][0]["available"], true);
-        for media_id in [id.as_str(), "already-deleted"] {
-            let value = serde_json::json!({"category":"early_learning","source":"local","mediaId":media_id,"isFavorite":false});
+        for media_id in [id, "already-deleted"] {
+            let value = serde_json::json!({"category":"early_learning","source":"quark","mediaId":media_id,"isFavorite":false});
             let response = app
                 .clone()
                 .oneshot(
@@ -2107,7 +2186,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn 昵称接口需要登录且仅允许修改当前用户昵称() {
-        let (_root, app, _) = test_app();
+        let (_root, app) = test_app();
         let anonymous = app
             .clone()
             .oneshot(
@@ -2187,7 +2266,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn 媒体接口拒绝未登录请求() {
-        let (_root, app, _) = test_app();
+        let (_root, app) = test_app();
         let response = app
             .oneshot(
                 axum::http::Request::builder()
@@ -2207,7 +2286,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn 登录_cookie_访问与退出形成完整会话链路() {
-        let (_root, app, _) = test_app();
+        let (_root, app) = early_app().await;
         let bad_login = app
             .clone()
             .oneshot(
@@ -2318,321 +2397,45 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn 返回有序视频列表() {
-        let (_root, app, id) = test_app();
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/videos")
-                    .body(Body::empty())
-                    .expect("请求应创建成功"),
-            )
-            .await
-            .expect("请求应成功");
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .expect("响应体应读取成功")
-            .to_bytes();
-        let text = String::from_utf8(body.to_vec()).expect("响应应为 UTF-8");
-        assert!(text.contains(&id));
-        assert!(text.contains("颜色"));
-        assert!(text.contains("\"folderPath\":\"课程\""));
-        assert!(text.contains("coverUrl"));
-        assert!(text.contains("\"hlsUrl\":null"));
-        assert!(text.contains("\"hlsStatus\":\"pending\""));
-    }
-
-    #[tokio::test]
-    async fn 就绪_hls_清单与分片使用正确类型和长期缓存() {
-        let root = tempdir().expect("临时目录应创建成功");
-        let media = root.path().join("media");
-        fs::create_dir_all(media.join("课程")).expect("媒体目录应创建成功");
-        fs::write(media.join("课程/颜色.mp4"), b"0123456789").expect("视频应写入成功");
-        fs::write(media.join("课程/颜色.png"), b"cover").expect("封面应写入成功");
-        let report = scan_media(&media).expect("媒体扫描应成功");
-        let id = report.catalog.entries()[0].id.clone();
-        let catalog = CatalogStore::new(report.catalog);
-        let updates = root.path().join("updates");
-        fs::create_dir_all(&updates).expect("升级包目录应创建成功");
-        let (_stop_tx, stop_rx) = watch::channel(false);
-        let (hls, _worker) =
-            HlsManager::start(root.path().join("hls-cache"), "ffmpeg".into(), 4, stop_rx)
-                .expect("HLS 管理器应创建成功");
-        hls.publish_test_asset(&id, "version-1")
-            .await
-            .expect("测试 HLS 资源应发布成功");
-        let app = build_router(AppState {
-            catalog,
-            hls,
-            update_dir: updates,
-            cloud: None,
-            auth: AuthService::for_tests(root.path().join("auth.db")),
-            cors_origins: vec![HeaderValue::from_static("http://localhost:5000")],
-        });
-
-        let list_response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/videos")
-                    .body(Body::empty())
-                    .expect("请求应创建成功"),
-            )
-            .await
-            .expect("请求应成功");
-        let list_body = list_response
-            .into_body()
-            .collect()
-            .await
-            .expect("响应体应读取成功")
-            .to_bytes();
-        let list_text = String::from_utf8(list_body.to_vec()).expect("响应应为 UTF-8");
-        assert!(list_text.contains("\"hlsStatus\":\"ready\""));
-        assert!(list_text.contains(&format!("/api/v1/videos/{id}/hls/version-1/index.m3u8")));
-
-        let playlist_response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/api/v1/videos/{id}/hls/version-1/index.m3u8"))
-                    .body(Body::empty())
-                    .expect("请求应创建成功"),
-            )
-            .await
-            .expect("请求应成功");
-        assert_eq!(playlist_response.status(), StatusCode::OK);
-        assert_eq!(
-            playlist_response.headers()[CONTENT_TYPE],
-            "application/vnd.apple.mpegurl"
-        );
-        assert_eq!(
-            playlist_response.headers()[CACHE_CONTROL],
-            "private, max-age=31536000, immutable"
-        );
-
-        let segment_response = app
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/api/v1/videos/{id}/hls/version-1/seg_00000.m4s"))
-                    .body(Body::empty())
-                    .expect("请求应创建成功"),
-            )
-            .await
-            .expect("请求应成功");
-        assert_eq!(segment_response.status(), StatusCode::OK);
-        assert_eq!(
-            segment_response.headers()[CONTENT_TYPE],
-            "video/iso.segment"
-        );
-    }
-
-    #[tokio::test]
-    async fn 分类资产重启后保持原播放地址且支持封面与分片范围请求() {
-        let temporary = tempdir().unwrap();
-        let root = temporary.path().canonicalize().unwrap();
-        let legacy = crate::hls_migration::tests::create_legacy(&root, "早教/佩奇 英语/第一集.mp4");
-        let id = crate::discovery::stable_id("早教/佩奇 英语/第一集.mp4");
-        let target = crate::asset_layout::grouped_video_dir(&root, "早教/佩奇 英语", &id).unwrap();
-        fs::create_dir_all(target.parent().unwrap()).unwrap();
-        fs::rename(legacy.parent().unwrap(), &target).unwrap();
-        let (entries, warnings) = crate::discovery::scan_published_assets(&root).unwrap();
-        assert!(warnings.is_empty());
-        let catalog = CatalogStore::new(crate::discovery::Catalog::new(entries));
-        let (_stop_tx, stop_rx) = watch::channel(false);
-        let (hls, _worker) =
-            HlsManager::start(root.clone(), "不存在的转码器".into(), 0, stop_rx).unwrap();
-        hls.restore_published_entries(catalog.snapshot().await.entries())
-            .await;
-        hls.enqueue_entries(catalog.snapshot().await.entries())
-            .await;
-        let app = build_router(AppState {
-            catalog: catalog.clone(),
-            hls,
-            update_dir: root.join("updates"),
-            cloud: None,
-            auth: AuthService::for_tests(root.join("auth.db")),
-            cors_origins: vec![HeaderValue::from_static("http://localhost:5000")],
-        });
-        let playlist_url = format!("/api/v1/videos/{id}/hls/version-1/index.m3u8");
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/videos")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        let text = String::from_utf8(body.to_vec()).unwrap();
-        assert!(text.contains(&playlist_url));
-        assert!(text.contains("\"hlsStatus\":\"ready\""));
-        assert!(text.contains("早教/佩奇 英语"));
-        for url in [&playlist_url, &format!("/api/v1/videos/{id}/cover")] {
-            let response = app
-                .clone()
-                .oneshot(Request::builder().uri(url).body(Body::empty()).unwrap())
-                .await
+    async fn 已移除的本地视频路由返回接口不存在() {
+        let (_root, app) = test_app();
+        for suffix in ["stream", "cover", "hls/version/index.m3u8"] {
+            let request = Request::builder()
+                .uri(format!("/api/v1/videos/video/{suffix}"))
+                .body(Body::empty())
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            assert!(
-                !response
-                    .into_body()
-                    .collect()
-                    .await
-                    .unwrap()
-                    .to_bytes()
-                    .is_empty()
-            );
+            let json = request_json(&app, request, StatusCode::NOT_FOUND).await;
+            assert_eq!(json["error"]["code"], "api_not_found");
         }
-        let segment_url = format!("/api/v1/videos/{id}/hls/version-1/seg_00000.m4s");
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(&segment_url)
-                    .header(RANGE, "bytes=0-3")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(
-            response
-                .into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes()
-                .len(),
-            4
-        );
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(&playlist_url)
-                    .method(Method::HEAD)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        fs::remove_dir_all(root.join("早教")).unwrap();
-        catalog
-            .replace(crate::discovery::Catalog::new(
-                crate::discovery::scan_published_assets(&root).unwrap().0,
-            ))
-            .await;
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri(&segment_url)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn 视频接口支持_range_与_head() {
-        let (_root, app, id) = test_app();
-        let range_response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/api/v1/videos/{id}/stream"))
-                    .header(RANGE, "bytes=2-5")
-                    .body(Body::empty())
-                    .expect("请求应创建成功"),
-            )
-            .await
-            .expect("请求应成功");
-        assert_eq!(range_response.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(range_response.headers()[CONTENT_RANGE], "bytes 2-5/10");
-        assert_eq!(range_response.headers()["x-accel-buffering"], "no");
-        let body = range_response
-            .into_body()
-            .collect()
-            .await
-            .expect("响应体应读取成功")
-            .to_bytes();
-        assert_eq!(&body[..], b"2345");
-
-        let head_response = app
-            .oneshot(
-                Request::builder()
-                    .method(Method::HEAD)
-                    .uri(format!("/api/v1/videos/{id}/stream"))
-                    .body(Body::empty())
-                    .expect("请求应创建成功"),
-            )
-            .await
-            .expect("请求应成功");
-        assert_eq!(head_response.status(), StatusCode::OK);
-        assert_eq!(head_response.headers()[CONTENT_LENGTH], "10");
-    }
-
-    #[tokio::test]
-    async fn 未知视频和未知_api_返回中文_json_错误() {
-        let (_root, app, _) = test_app();
-        let video_response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/videos/missing/stream")
-                    .body(Body::empty())
-                    .expect("请求应创建成功"),
-            )
-            .await
-            .expect("请求应成功");
-        assert_eq!(video_response.status(), StatusCode::NOT_FOUND);
-
-        let api_response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/unknown")
-                    .body(Body::empty())
-                    .expect("请求应创建成功"),
-            )
-            .await
-            .expect("请求应成功");
-        assert_eq!(api_response.status(), StatusCode::NOT_FOUND);
-        assert_eq!(api_response.headers()[CONTENT_TYPE], "application/json");
     }
 
     #[tokio::test]
     async fn 云端网盘未启用时返回中文_503() {
-        let (_root, app, _) = test_app();
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/cloud/videos")
-                    .body(Body::empty())
-                    .expect("请求应创建成功"),
-            )
-            .await
-            .expect("请求应成功");
+        let (_root, app) = test_app();
+        for path in ["/api/v1/videos", "/api/v1/cloud/videos"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .body(Body::empty())
+                        .expect("请求应创建成功"),
+                )
+                .await
+                .expect("请求应成功");
 
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .expect("响应体应读取成功")
-            .to_bytes();
-        let text = String::from_utf8(body.to_vec()).expect("响应应为 UTF-8");
-        assert!(text.contains("云端网盘内容尚未启用"));
-        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(json["error"]["code"], "cloud_disabled");
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body = response
+                .into_body()
+                .collect()
+                .await
+                .expect("响应体应读取成功")
+                .to_bytes();
+            let text = String::from_utf8(body.to_vec()).expect("响应应为 UTF-8");
+            assert!(text.contains("云端网盘内容尚未启用"));
+            let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(json["error"]["code"], "cloud_disabled");
+        }
     }
 
     #[tokio::test]
@@ -2671,26 +2474,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn 无法满足的_range_返回_416() {
-        let (_root, app, id) = test_app();
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/api/v1/videos/{id}/stream"))
-                    .header(RANGE, "bytes=20-30")
-                    .body(Body::empty())
-                    .expect("请求应创建成功"),
-            )
-            .await
-            .expect("请求应成功");
-
-        assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
-        assert_eq!(response.headers()[CONTENT_RANGE], "bytes */10");
-    }
-
-    #[tokio::test]
     async fn 跨域响应暴露播放器所需响应头() {
-        let (_root, app, _) = test_app();
+        let (_root, app) = early_app().await;
         let response = app
             .oneshot(
                 Request::builder()
@@ -2715,7 +2500,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn 非_api_路径由独立服务返回中文_json_404() {
-        let (_root, app, _) = test_app();
+        let (_root, app) = test_app();
         let response = app
             .oneshot(
                 Request::builder()
@@ -2732,7 +2517,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn 无升级清单时返回_204() {
-        let (_root, app, _) = test_app();
+        let (_root, app) = test_app();
         let response = app
             .oneshot(
                 Request::builder()
@@ -2747,7 +2532,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn 升级清单与安装包支持安全读取和_range() {
-        let (root, app, _) = test_app();
+        let (root, app) = test_app();
         let updates = root.path().join("updates");
         fs::write(updates.join("bobo-learning-2.apk"), b"0123456789").expect("升级包应写入成功");
         fs::write(

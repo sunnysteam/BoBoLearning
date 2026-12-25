@@ -13,7 +13,6 @@ base64 = "0.22.1"
 futures-util = "0.3.31"
 hmac = "0.12.1"
 natord = "1.0.9"
-notify = "8.2.0"
 password-auth = "1.0.0"
 rand = "0.10.2"
 reqwest = { version = "0.12.24", default-features = false, features = ["json", "stream", "rustls-tls"] }
@@ -26,7 +25,6 @@ tower = { version = "0.5.2", features = ["util"] }
 tower-http = { version = "0.7.1", features = ["cors", "fs", "trace"] }
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt"] }
-walkdir = "2.5.0"
 
 [dev-dependencies]
 http-body-util = "0.1.3"

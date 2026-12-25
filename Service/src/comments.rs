@@ -10,9 +10,8 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
 
 use crate::{
-    api::{AppState, RequestSession, cloud_source_key, error_response},
+    api::{AppState, RequestSession, error_response},
     auth::{AuthService, unix_timestamp},
-    cloud::CloudMediaKind,
     favorites::FavoriteCategory,
 };
 
@@ -41,11 +40,7 @@ pub struct CommentQuery {
 
 impl CommentQuery {
     fn valid(&self) -> bool {
-        let source_valid = match self.category {
-            FavoriteCategory::EarlyLearning => self.source == "local",
-            _ => self.source == "quark",
-        };
-        source_valid
+        self.source == "quark"
             && !self.media_id.is_empty()
             && self.media_id.len() <= 128
             && self
@@ -172,6 +167,34 @@ fn json_response(value: impl Serialize) -> Response {
     ([(CACHE_CONTROL, "no-store")], Json(value)).into_response()
 }
 
+async fn ensure_comment_target(
+    state: &AppState,
+    category: FavoriteCategory,
+    media_id: &str,
+    not_found_message: &'static str,
+) -> Option<Response> {
+    let Some(cloud) = &state.cloud else {
+        return Some(error_response(
+            StatusCode::CONFLICT,
+            "source_changed",
+            "内容来源已变化，请刷新列表后重试",
+        ));
+    };
+    match category.find_title(cloud, media_id).await {
+        Ok(Some(_)) => None,
+        Ok(None) => Some(error_response(
+            StatusCode::NOT_FOUND,
+            "media_not_found",
+            not_found_message,
+        )),
+        Err(_) => Some(error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "media_unavailable",
+            "暂时无法确认内容，请稍后重试",
+        )),
+    }
+}
+
 pub async fn list(State(state): State<AppState>, Query(query): Query<CommentQuery>) -> Response {
     if !query.valid() {
         return error_response(
@@ -179,6 +202,11 @@ pub async fn list(State(state): State<AppState>, Query(query): Query<CommentQuer
             "invalid_comment_query",
             "评论资源参数无效",
         );
+    }
+    if let Some(response) =
+        ensure_comment_target(&state, query.category, &query.media_id, "内容已不存在").await
+    {
+        return response;
     }
     match state.auth.read_comments(query, false).await {
         Ok(page) => json_response(page),
@@ -193,6 +221,11 @@ pub async fn count(State(state): State<AppState>, Query(query): Query<CommentQue
             "invalid_comment_query",
             "评论资源参数无效",
         );
+    }
+    if let Some(response) =
+        ensure_comment_target(&state, query.category, &query.media_id, "内容已不存在").await
+    {
+        return response;
     }
     match state.auth.read_comments(query, true).await {
         Ok(page) => json_response(serde_json::json!({"total":page.total})),
@@ -228,48 +261,15 @@ pub async fn create(
             "请输入 1–500 字的评论，并检查回复对象",
         );
     }
-    let exists = match input.category {
-        FavoriteCategory::EarlyLearning => state
-            .catalog
-            .snapshot()
-            .await
-            .find(&input.media_id)
-            .is_some(),
-        category => {
-            let Some(cloud) = state
-                .cloud
-                .as_ref()
-                .filter(|c| cloud_source_key(c) == input.source)
-            else {
-                return error_response(
-                    StatusCode::CONFLICT,
-                    "source_changed",
-                    "内容来源已变化，请刷新列表后重试",
-                );
-            };
-            let kind = if category == FavoriteCategory::CloudVideo {
-                CloudMediaKind::Video
-            } else {
-                CloudMediaKind::Photo
-            };
-            match cloud.find_media(kind, &input.media_id).await {
-                Ok(item) => item.is_some(),
-                Err(_) => {
-                    return error_response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "media_unavailable",
-                        "暂时无法确认内容，请稍后重试",
-                    );
-                }
-            }
-        }
-    };
-    if !exists {
-        return error_response(
-            StatusCode::NOT_FOUND,
-            "media_not_found",
-            "内容已不存在，无法发表评论",
-        );
+    if let Some(response) = ensure_comment_target(
+        &state,
+        input.category,
+        &input.media_id,
+        "内容已不存在，无法发表评论",
+    )
+    .await
+    {
+        return response;
     }
     match state.auth.write_comment(session.user.id, input).await {
         Ok(WriteOutcome::Saved(item, total)) => {
@@ -296,14 +296,14 @@ mod tests {
     fn query(media: &str) -> CommentQuery {
         CommentQuery {
             category: FavoriteCategory::EarlyLearning,
-            source: "local".into(),
+            source: "quark".into(),
             media_id: media.into(),
         }
     }
     fn input(media: &str, request: &str, parent: Option<i64>) -> CreateComment {
         CreateComment {
             category: FavoriteCategory::EarlyLearning,
-            source: "local".into(),
+            source: "quark".into(),
             media_id: media.into(),
             content: "一起看视频🍍".into(),
             parent_id: parent,
@@ -327,7 +327,7 @@ mod tests {
                     .set_favorite(
                         user.id,
                         FavoriteCategory::EarlyLearning,
-                        "local".into(),
+                        "quark".into(),
                         media.clone(),
                         Some(media.clone()),
                     )
@@ -349,7 +349,7 @@ mod tests {
             Some(session.user)
         );
         let counts = auth
-            .media_engagement_counts(FavoriteCategory::EarlyLearning, "local")
+            .media_engagement_counts(FavoriteCategory::EarlyLearning, "quark")
             .await
             .unwrap();
         assert_eq!(counts.len(), 32);
@@ -459,7 +459,6 @@ mod tests {
         for category in [FavoriteCategory::CloudVideo, FavoriteCategory::CloudPhoto] {
             let mut q = query("id");
             q.category = category;
-            q.source = "quark".into();
             assert_eq!(auth.read_comments(q, true).await.unwrap().total, 0);
         }
     }

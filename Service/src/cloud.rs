@@ -5,7 +5,7 @@ use axum::{body::Bytes, http::HeaderMap};
 use futures_util::Stream;
 use reqwest::{Method, Response, Url};
 
-use crate::quark::{CatalogSnapshot, QuarkCloud, QuarkCloudError};
+use crate::quark::{CatalogSnapshot, QuarkCatalogScope, QuarkCloud, QuarkCloudError};
 
 /// 云端媒体类型。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -36,6 +36,12 @@ pub struct CloudMediaItem {
 pub(crate) struct PreparedCloudMediaEntry {
     pub item: CloudMediaItem,
     pub display_name: String,
+}
+
+pub(crate) struct PreparedEarlyLearningVideo {
+    pub item: CloudMediaItem,
+    pub title: String,
+    pub folder_path: String,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -104,6 +110,12 @@ impl CloudSource {
         }
     }
 
+    pub fn early_learning_path(&self) -> &str {
+        match self {
+            Self::Quark(cloud) => cloud.early_learning_path(),
+        }
+    }
+
     pub fn supports_safe_direct(&self) -> bool {
         match self {
             Self::Quark(cloud) => cloud.supports_edge_direct(),
@@ -140,6 +152,16 @@ impl CloudSource {
                 .await
                 .map_err(CloudSourceError::Quark),
         }
+    }
+
+    pub async fn find_early_learning_video(
+        &self,
+        id: &str,
+    ) -> Result<Option<PreparedEarlyLearningVideo>, CloudSourceError> {
+        let (_, catalog) = self.catalog_snapshot().await?;
+        Ok(catalog
+            .find(id, QuarkCatalogScope::EarlyLearning, CloudMediaKind::Video)
+            .map(|entry| entry.early_learning_video()))
     }
 
     pub async fn proxy_thumbnail(

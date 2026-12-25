@@ -27,7 +27,7 @@ use crate::{
     api::cloud_filename,
     cloud::{
         CloudContentResponse, CloudMediaItem, CloudMediaKind, ConditionalHeaders,
-        PreparedCloudMediaEntry,
+        PreparedCloudMediaEntry, PreparedEarlyLearningVideo,
     },
     edge::EdgeRelay,
 };
@@ -36,6 +36,7 @@ const API_BASE_URL: &str = "https://drive-pc.quark.cn/1/clouddrive/";
 const ACCOUNT_INFO_URL: &str = "https://pan.quark.cn/account/info";
 const REFERER_VALUE: &str = "https://pan.quark.cn/";
 const USER_AGENT_VALUE: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/3.14.2 Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch";
+const PATH_LIST: &str = "file/info/path_list";
 const PAGE_SIZE: usize = 200;
 const DEFAULT_CATALOG_CACHE_SECS: u64 = 60;
 const MISSING_ID_TTL: Duration = Duration::from_secs(15);
@@ -50,11 +51,38 @@ const PARALLEL_STREAM_CONCURRENCY: usize = 3;
 const GLOBAL_CHUNK_LIMIT: usize = 12;
 const PARALLEL_STREAM_ATTEMPTS: usize = 3;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QuarkCatalogScope {
+    Cloud,
+    EarlyLearning,
+}
+
 /// 已通过夸克目录接口校验的只读媒体条目。
 #[derive(Clone, Debug)]
-struct QuarkMediaEntry {
+pub(crate) struct QuarkMediaEntry {
+    scope: QuarkCatalogScope,
+    folder_path: String,
     item: CloudMediaItem,
     thumbnail_source: Option<Url>,
+}
+
+impl QuarkMediaEntry {
+    pub(crate) fn early_learning_video(&self) -> PreparedEarlyLearningVideo {
+        let name = &self.item.file_name;
+        let title = match name.rsplit_once('.') {
+            Some((stem, ext))
+                if !stem.is_empty() && is_video_extension(&ext.to_ascii_lowercase()) =>
+            {
+                stem
+            }
+            _ => name,
+        };
+        PreparedEarlyLearningVideo {
+            item: self.item.clone(),
+            title: title.to_owned(),
+            folder_path: self.folder_path.clone(),
+        }
+    }
 }
 
 /// 不包含上游 URL、文件名或 Cookie 的安全错误。
@@ -94,6 +122,7 @@ struct QuarkCloudInner {
     api_base_url: Url,
     account_info_url: Url,
     root_path: String,
+    early_learning_path: String,
     cookie_store: CookieStore,
     api_request_lock: Mutex<()>,
     in_flight_catalog: Mutex<Option<Flight<Arc<CatalogSnapshot>>>>,
@@ -142,6 +171,7 @@ pub(crate) struct CatalogSnapshot {
     pub generation: u64,
     pub videos: Vec<PreparedCloudMediaEntry>,
     pub photos: Vec<PreparedCloudMediaEntry>,
+    pub early_learning_videos: Vec<PreparedEarlyLearningVideo>,
     // 刷新批次独立于业务代次，缩略图换签时仍能合并强刷并隔离负缓存。
     revision: u64,
     loaded_at: Instant,
@@ -150,6 +180,16 @@ pub(crate) struct CatalogSnapshot {
 }
 
 impl CatalogSnapshot {
+    pub(crate) fn find(
+        &self,
+        id: &str,
+        scope: QuarkCatalogScope,
+        kind: CloudMediaKind,
+    ) -> Option<&QuarkMediaEntry> {
+        self.get(id)
+            .filter(|entry| entry.scope == scope && entry.item.kind == kind)
+    }
+
     fn get(&self, id: &str) -> Option<&QuarkMediaEntry> {
         self.index_by_id.get(id).map(|&index| &self.entries[index])
     }
@@ -211,12 +251,11 @@ struct AccountData {
 
 #[derive(Deserialize)]
 struct PathInfo {
-    fid: String,
+    fid: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct ListData {
-    #[serde(default)]
     list: Vec<ListEntry>,
 }
 
@@ -255,7 +294,7 @@ impl QuarkCloud {
     #[cfg(test)]
     pub(crate) async fn with_cached_items_for_tests(items: Vec<CloudMediaItem>) -> Self {
         let cloud = Self::build(
-            "/test".into(),
+            ("/test".into(), "/菠萝早教".into()),
             CookieStore::new(PathBuf::new(), BTreeMap::new()),
             Url::parse("http://127.0.0.1:1/").unwrap(),
             Url::parse("http://127.0.0.1:1/account").unwrap(),
@@ -269,6 +308,8 @@ impl QuarkCloud {
                 items
                     .into_iter()
                     .map(|item| QuarkMediaEntry {
+                        scope: QuarkCatalogScope::Cloud,
+                        folder_path: String::new(),
                         item,
                         thumbnail_source: None,
                     })
@@ -278,14 +319,35 @@ impl QuarkCloud {
         cloud
     }
 
+    #[cfg(test)]
+    pub(crate) async fn publish_video_for_tests(&self, scope: QuarkCatalogScope) {
+        self.publish_catalog(vec![QuarkMediaEntry {
+            scope,
+            folder_path: match scope {
+                QuarkCatalogScope::EarlyLearning => "课程/启蒙".into(),
+                QuarkCatalogScope::Cloud => String::new(),
+            },
+            item: CloudMediaItem {
+                id: "video".into(),
+                file_name: "颜色.MP4".into(),
+                size_bytes: 1024,
+                modified_at: 1_700_000_000,
+                kind: CloudMediaKind::Video,
+            },
+            thumbnail_source: None,
+        }])
+        .await;
+    }
+
     /// 根据环境变量初始化；未启用时返回 `None`。
     pub async fn from_env() -> Result<Option<Self>> {
         if !parse_bool_env("BOBO_QUARK_ENABLED", false)? {
             return Ok(None);
         }
 
-        let root_path = normalize_root_path(
+        let roots = catalog_roots(
             env::var("BOBO_QUARK_ROOT_PATH").unwrap_or_else(|_| "/菠萝乐园".to_owned()),
+            env::var("BOBO_QUARK_EARLY_LEARNING_PATH").unwrap_or_else(|_| "/菠萝早教".to_owned()),
         )?;
         let cookie_path = env::var_os("BOBO_QUARK_COOKIE_PATH")
             .filter(|value| !value.is_empty())
@@ -300,7 +362,7 @@ impl QuarkCloud {
         let cookie_store = CookieStore::load(cookie_path).await?;
         let edge_relay = EdgeRelay::from_env()?;
         Self::build(
-            root_path,
+            roots,
             cookie_store,
             Url::parse(API_BASE_URL).expect("固定夸克 API 地址应有效"),
             Url::parse(ACCOUNT_INFO_URL).expect("固定夸克账户地址应有效"),
@@ -312,7 +374,7 @@ impl QuarkCloud {
     }
 
     fn build(
-        root_path: String,
+        (root_path, early_learning_path): (String, String),
         cookie_store: CookieStore,
         api_base_url: Url,
         account_info_url: Url,
@@ -340,6 +402,7 @@ impl QuarkCloud {
                 api_base_url,
                 account_info_url,
                 root_path,
+                early_learning_path,
                 cookie_store,
                 api_request_lock: Mutex::new(()),
                 in_flight_catalog: Mutex::new(None),
@@ -361,6 +424,10 @@ impl QuarkCloud {
         &self.inner.root_path
     }
 
+    pub fn early_learning_path(&self) -> &str {
+        &self.inner.early_learning_path
+    }
+
     pub(crate) async fn catalog_snapshot(
         &self,
     ) -> Result<(&str, Arc<CatalogSnapshot>), QuarkCloudError> {
@@ -377,7 +444,7 @@ impl QuarkCloud {
             .await?
             .entries
             .iter()
-            .filter(|entry| entry.item.kind == kind)
+            .filter(|entry| entry.scope == QuarkCatalogScope::Cloud && entry.item.kind == kind)
             .map(|entry| entry.item.clone())
             .collect::<Vec<_>>();
         Ok(items)
@@ -391,8 +458,7 @@ impl QuarkCloud {
         Ok(self
             .load_catalog()
             .await?
-            .get(id)
-            .filter(|entry| entry.item.kind == kind)
+            .find(id, QuarkCatalogScope::Cloud, kind)
             .map(|entry| entry.item.clone()))
     }
 
@@ -1057,6 +1123,16 @@ impl QuarkCloud {
     }
 
     async fn publish_catalog(&self, entries: Vec<QuarkMediaEntry>) -> Arc<CatalogSnapshot> {
+        // 同一文件可能在两次扫描之间跨根移动。先保留最后一次归属，再派生所有列表。
+        let mut unique = HashMap::with_capacity(entries.len());
+        for entry in entries {
+            unique.insert(entry.item.id.clone(), entry);
+        }
+        let mut entries: Vec<_> = unique
+            .into_values()
+            .filter(|e| e.scope == QuarkCatalogScope::Cloud || e.item.kind == CloudMediaKind::Video)
+            .collect();
+        sort_quark_entries(&mut entries);
         let index_by_id = entries
             .iter()
             .enumerate()
@@ -1064,7 +1140,12 @@ impl QuarkCloud {
             .collect::<HashMap<_, _>>();
         let mut videos = Vec::new();
         let mut photos = Vec::new();
+        let mut early_learning_videos = Vec::new();
         for entry in &entries {
+            if entry.scope == QuarkCatalogScope::EarlyLearning {
+                early_learning_videos.push(entry.early_learning_video());
+                continue;
+            }
             let item = &entry.item;
             let list = match item.kind {
                 CloudMediaKind::Video => &mut videos,
@@ -1080,19 +1161,30 @@ impl QuarkCloud {
                 std::cmp::Reverse((e.display_name.to_lowercase(), e.display_name.clone()))
             });
         }
+        early_learning_videos.sort_by(|a, b| {
+            natord::compare_ignore_case(&a.folder_path, &b.folder_path)
+                .then_with(|| a.folder_path.cmp(&b.folder_path))
+                .then_with(|| natord::compare_ignore_case(&a.item.file_name, &b.item.file_name))
+                .then_with(|| a.item.file_name.cmp(&b.item.file_name))
+                .then_with(|| a.item.id.cmp(&b.item.id))
+        });
         let mut catalog = self.inner.catalog.lock().await;
         let generation = catalog.as_ref().map_or(1, |old| {
-            let unchanged = entries.len() == index_by_id.len()
-                && old.entries.len() == entries.len()
-                && entries
-                    .iter()
-                    .all(|e| old.get(&e.item.id).is_some_and(|prev| prev.item == e.item));
+            let unchanged = old.entries.len() == entries.len()
+                && entries.iter().all(|e| {
+                    old.get(&e.item.id).is_some_and(|prev| {
+                        prev.scope == e.scope
+                            && prev.folder_path == e.folder_path
+                            && prev.item == e.item
+                    })
+                });
             old.generation + u64::from(!unchanged)
         });
         let snapshot = Arc::new(CatalogSnapshot {
             generation,
             videos,
             photos,
+            early_learning_videos,
             revision: catalog.as_ref().map_or(1, |s| s.revision + 1),
             loaded_at: Instant::now(),
             entries,
@@ -1105,29 +1197,64 @@ impl QuarkCloud {
 
     async fn fetch_catalog(&self) -> std::result::Result<Vec<QuarkMediaEntry>, QuarkCloudError> {
         self.check_account().await?;
+        let root = self.resolve_root(self.root_path()).await?;
+        let early = self.resolve_root(self.early_learning_path()).await?;
+        if root == early {
+            return Err(if root.is_none() {
+                QuarkCloudError::RootNotFound
+            } else {
+                QuarkCloudError::Unavailable
+            });
+        }
+        let mut entries = Vec::new();
+        if let Some(fid) = root {
+            self.scan_root(fid, QuarkCatalogScope::Cloud, &mut entries)
+                .await?;
+        }
+        if let Some(fid) = early {
+            self.scan_root(fid, QuarkCatalogScope::EarlyLearning, &mut entries)
+                .await?;
+        }
+        Ok(entries)
+    }
+
+    async fn resolve_root(&self, path: &str) -> Result<Option<String>, QuarkCloudError> {
         let paths: Vec<Option<PathInfo>> = self
             .send_api(
                 Method::POST,
-                "file/info/path_list",
+                PATH_LIST,
                 &[("pr", "ucpro"), ("fr", "pc")],
                 Some(json!({
-                    "file_path": [self.inner.root_path.as_str()],
+                    "file_path": [path],
                     "namespace": "0"
                 })),
             )
             .await?;
-        let root_fid = paths
+        if paths.len() > 1 {
+            tracing::warn!("夸克目录查询 {path} 返回异常多项结果，拒绝降级为空目录");
+            return Err(QuarkCloudError::Unavailable);
+        }
+        let fid = paths
             .into_iter()
-            .flatten()
             .next()
-            .map(|path| path.fid)
-            .filter(|fid| !fid.is_empty())
-            .ok_or(QuarkCloudError::RootNotFound)?;
+            .flatten()
+            .and_then(|p| p.fid)
+            .filter(|id| !id.trim().is_empty());
+        if fid.is_none() {
+            tracing::warn!("夸克网盘目录 {path} 未找到，将此分类视为空");
+        }
+        Ok(fid)
+    }
 
-        let mut entries = Vec::new();
-        let mut directories = VecDeque::from([root_fid]);
+    async fn scan_root(
+        &self,
+        root_fid: String,
+        scope: QuarkCatalogScope,
+        entries: &mut Vec<QuarkMediaEntry>,
+    ) -> Result<(), QuarkCloudError> {
+        let mut directories = VecDeque::from([(root_fid, String::new())]);
         let mut visited = HashSet::new();
-        while let Some(directory) = directories.pop_front() {
+        while let Some((directory, folder_path)) = directories.pop_front() {
             if !visited.insert(directory.clone()) {
                 continue;
             }
@@ -1160,9 +1287,18 @@ impl QuarkCloud {
                 for item in data.list {
                     if item.is_directory() {
                         if !item.fid.is_empty() {
-                            directories.push_back(item.fid);
+                            let path = match scope {
+                                QuarkCatalogScope::Cloud => String::new(),
+                                QuarkCatalogScope::EarlyLearning if folder_path.is_empty() => {
+                                    item.file_name
+                                }
+                                QuarkCatalogScope::EarlyLearning => {
+                                    format!("{folder_path}/{}", item.file_name)
+                                }
+                            };
+                            directories.push_back((item.fid, path));
                         }
-                    } else if let Some(entry) = item.into_media_entry() {
+                    } else if let Some(entry) = item.into_media_entry(scope, &folder_path) {
                         entries.push(entry);
                     }
                 }
@@ -1172,8 +1308,7 @@ impl QuarkCloud {
                 page = page.checked_add(1).ok_or(QuarkCloudError::Unavailable)?;
             }
         }
-        sort_quark_entries(&mut entries);
-        Ok(entries)
+        Ok(())
     }
 
     async fn check_account(&self) -> std::result::Result<(), QuarkCloudError> {
@@ -1183,6 +1318,7 @@ impl QuarkCloud {
                 self.inner.account_info_url.clone(),
                 &[("fr", "pc"), ("platform", "pc")],
                 None,
+                true,
             )
             .await?;
         if data.nickname.is_empty() {
@@ -1203,7 +1339,8 @@ impl QuarkCloud {
             .api_base_url
             .join(relative_path)
             .map_err(|_| QuarkCloudError::Unavailable)?;
-        self.send_json_url(method, url, query, body).await
+        self.send_json_url(method, url, query, body, relative_path != PATH_LIST)
+            .await
     }
 
     async fn send_json_url<T: DeserializeOwned>(
@@ -1212,6 +1349,7 @@ impl QuarkCloud {
         url: Url,
         query: &[(&str, &str)],
         body: Option<Value>,
+        retry_auth: bool,
     ) -> std::result::Result<T, QuarkCloudError> {
         validate_quark_url(&url)?;
         let _request_guard = self.inner.api_request_lock.lock().await;
@@ -1261,7 +1399,8 @@ impl QuarkCloud {
                     last_error = classify_api_error(status, -1, "");
                 }
             }
-            if attempt == 0
+            if retry_auth
+                && attempt == 0
                 && (cookie_changed
                     || is_retryable_auth_status(status)
                     || last_error == QuarkCloudError::Unauthorized)
@@ -1376,7 +1515,11 @@ impl ListEntry {
         self.dir || (self.file_type == 0 && self.obj_category.is_empty())
     }
 
-    fn into_media_entry(self) -> Option<QuarkMediaEntry> {
+    fn into_media_entry(
+        self,
+        scope: QuarkCatalogScope,
+        folder_path: &str,
+    ) -> Option<QuarkMediaEntry> {
         let kind = media_kind(&self)?;
         let thumbnail_source = [
             self.big_thumbnail.as_str(),
@@ -1391,6 +1534,8 @@ impl ListEntry {
             return None;
         }
         Some(QuarkMediaEntry {
+            scope,
+            folder_path: folder_path.to_owned(),
             item: CloudMediaItem {
                 id: self.fid,
                 file_name: self.file_name,
@@ -1401,6 +1546,24 @@ impl ListEntry {
             thumbnail_source,
         })
     }
+}
+
+fn is_video_extension(ext: &str) -> bool {
+    matches!(
+        ext,
+        "mp4"
+            | "m4v"
+            | "mov"
+            | "mkv"
+            | "webm"
+            | "avi"
+            | "wmv"
+            | "flv"
+            | "mpeg"
+            | "mpg"
+            | "3gp"
+            | "ts"
+    )
 }
 
 fn media_kind(entry: &ListEntry) -> Option<CloudMediaKind> {
@@ -1441,7 +1604,10 @@ where
 }
 
 fn sort_quark_entries(entries: &mut [QuarkMediaEntry]) {
-    entries.sort_by(|left, right| natord::compare(&right.item.file_name, &left.item.file_name));
+    entries.sort_by(|left, right| {
+        natord::compare(&right.item.file_name, &left.item.file_name)
+            .then_with(|| left.item.id.cmp(&right.item.id))
+    });
 }
 
 fn api_code_is_success(code: &Value) -> bool {
@@ -1949,12 +2115,37 @@ fn replace_cookie_file(tmp: &Path, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn normalize_root_path(value: String) -> Result<String> {
-    let normalized = value.trim().trim_end_matches('/');
-    if normalized.is_empty() || !normalized.starts_with('/') {
-        bail!("BOBO_QUARK_ROOT_PATH 必须是以 / 开头的网盘绝对路径");
+fn normalize_root_path(name: &str, value: &str) -> Result<String> {
+    let value = value.trim();
+    if !value.starts_with('/') || value.contains('\\') || value.chars().any(char::is_control) {
+        bail!("{name} 必须是以 / 开头的网盘绝对路径");
     }
-    Ok(normalized.to_owned())
+    let path = value.trim_end_matches('/');
+    if path.is_empty() {
+        return Ok("/".into());
+    }
+    if path[1..]
+        .split('/')
+        .any(|part| matches!(part.trim(), "" | "." | ".."))
+    {
+        bail!("{name} 包含非法路径段");
+    }
+    Ok(path.to_owned())
+}
+
+fn catalog_roots(root: String, early: String) -> Result<(String, String)> {
+    let root = normalize_root_path("BOBO_QUARK_ROOT_PATH", &root)?;
+    let early = normalize_root_path("BOBO_QUARK_EARLY_LEARNING_PATH", &early)?;
+    let contains = |parent: &str, child: &str| {
+        parent == "/"
+            || child
+                .strip_prefix(parent)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    if contains(&root, &early) || contains(&early, &root) {
+        bail!("BOBO_QUARK_ROOT_PATH 与 BOBO_QUARK_EARLY_LEARNING_PATH 不能相同或互相包含");
+    }
+    Ok((root, early))
 }
 
 fn parse_bool_env(name: &str, default: bool) -> Result<bool> {
@@ -2002,6 +2193,9 @@ mod tests {
         base_url: String,
         catalog_requests: Arc<std::sync::Mutex<Vec<StatusCode>>>,
         catalog_status: Arc<std::sync::Mutex<StatusCode>>,
+        path_requests: Arc<std::sync::Mutex<Vec<Value>>>,
+        roots: Arc<std::sync::Mutex<HashMap<String, Value>>>,
+        directories: Arc<std::sync::Mutex<HashMap<String, Value>>>,
         downloads: Arc<std::sync::Mutex<usize>>,
         media_headers: Arc<std::sync::Mutex<Vec<HeaderMap>>>,
         media_cookie: Arc<std::sync::Mutex<String>>,
@@ -2044,15 +2238,36 @@ mod tests {
             .into_response()
     }
 
-    async fn mock_path_list() -> Json<Value> {
-        Json(json!({"code": 0, "data": [{"fid": "root"}]}))
+    async fn mock_path_list(
+        State(state): State<MockQuarkState>,
+        Json(body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        state.path_requests.lock().unwrap().push(body.clone());
+        let path = body["file_path"][0].as_str().unwrap();
+        let root = state
+            .roots
+            .lock()
+            .unwrap()
+            .get(path)
+            .cloned()
+            .unwrap_or(Value::Null);
+        if let Some(code) = root.as_u64() {
+            return (
+                StatusCode::from_u16(code as u16).unwrap(),
+                Json(json!({"code":code})),
+            );
+        }
+        (StatusCode::OK, Json(json!({"code": 0, "data": [root]})))
     }
 
     async fn mock_file_list(
         State(state): State<MockQuarkState>,
         Query(query): Query<HashMap<String, String>>,
     ) -> Json<Value> {
-        let list = if query.get("pdir_fid").map(String::as_str) == Some("root") {
+        let fid = &query["pdir_fid"];
+        let list = if let Some(list) = state.directories.lock().unwrap().get(fid) {
+            list.clone()
+        } else if fid == "root" {
             json!([
                 {"fid":"child","file_name":"课程","dir":true,"file_type":0},
                 {"fid":"photo","file_name":"照片.png","dir":false,"file_type":1,"obj_category":"image","size":8,"updated_at":1700000000000_i64,"thumbnail":format!("{}/media/thumbnail", state.base_url)}
@@ -2129,6 +2344,12 @@ mod tests {
             base_url,
             catalog_requests: Arc::default(),
             catalog_status: Arc::default(),
+            path_requests: Arc::default(),
+            roots: Arc::new(std::sync::Mutex::new(HashMap::from([(
+                "/菠萝乐园".into(),
+                json!({"fid":"root"}),
+            )]))),
+            directories: Arc::default(),
             downloads: Arc::default(),
             media_headers: Arc::default(),
             media_cookie: Arc::new(std::sync::Mutex::new(String::new())),
@@ -2163,7 +2384,7 @@ mod tests {
         let (mock, server) = start_mock_quark().await;
         let dir = tempdir().unwrap();
         let cloud = mock_cloud(&mock, &dir.path().join("cookie.txt")).await;
-        let (_root, app, _) =
+        let (_root, app) =
             test_app_with_cloud(Some(crate::cloud::CloudSource::Quark(cloud.clone())));
         let uri = "/api/v1/cloud/media/photo/thumbnail";
         let response = app
@@ -2556,7 +2777,7 @@ mod tests {
     async fn mock_cloud(mock: &MockQuarkState, cookie_path: &Path) -> QuarkCloud {
         fs::write(cookie_path, "session=base; __puus=old").unwrap();
         QuarkCloud::build(
-            "/菠萝乐园".to_owned(),
+            ("/菠萝乐园".into(), "/菠萝早教".into()),
             CookieStore::load(cookie_path.to_owned()).await.unwrap(),
             Url::parse(&format!("{}/1/clouddrive/", mock.base_url)).unwrap(),
             Url::parse(&format!("{}/account/info", mock.base_url)).unwrap(),
@@ -2615,6 +2836,214 @@ mod tests {
         assert_eq!(body, expected_body);
     }
 
+    #[test]
+    fn 双根规范化后拒绝相同父子与非法路径段() {
+        assert_eq!(normalize_root_path("测试", "/").unwrap(), "/");
+        assert_eq!(
+            catalog_roots("/课程/".into(), "/课程2///".into()).unwrap(),
+            ("/课程".into(), "/课程2".into())
+        );
+        for (a, b) in [
+            ("/a/", "/a"),
+            ("/a", "/a/b"),
+            ("/a/b", "/a/"),
+            ("/", "/b"),
+            ("/a", "/"),
+        ] {
+            assert!(catalog_roots(a.into(), b.into()).is_err());
+        }
+        for invalid in ["", "a", "/a/../b", "/./a", "/a//b", "/a\\b", "/a/\0"] {
+            assert!(catalog_roots(invalid.into(), "/b".into()).is_err());
+            assert!(catalog_roots("/b".into(), invalid.into()).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn 单根缺失独立降级且双根缺失或同一目录拒绝发布() {
+        let (mock, server) = start_mock_quark().await;
+        let dir = tempdir().unwrap();
+        let cloud = mock_cloud(&mock, &dir.path().join("cookie.txt")).await;
+        let first = cloud.load_catalog().await.unwrap();
+        assert_eq!(
+            *mock.path_requests.lock().unwrap(),
+            [
+                json!({"file_path":["/菠萝乐园"],"namespace":"0"}),
+                json!({"file_path":["/菠萝早教"],"namespace":"0"})
+            ]
+        );
+        assert_eq!((first.videos.len(), first.photos.len()), (1, 1));
+        assert!(first.early_learning_videos.is_empty());
+        mock.roots
+            .lock()
+            .unwrap()
+            .insert("/菠萝早教".into(), json!({"fid":"root"}));
+        assert!(matches!(
+            cloud.refresh_catalog(Some(first.revision)).await,
+            Err(QuarkCloudError::Unavailable)
+        ));
+        mock.roots
+            .lock()
+            .unwrap()
+            .insert("/菠萝乐园".into(), json!({"fid":""}));
+        let second = cloud.refresh_catalog(Some(first.revision)).await.unwrap();
+        assert!(second.videos.is_empty() && second.photos.is_empty());
+        assert_eq!(second.entries.len(), 1);
+        assert_eq!(second.early_learning_videos[0].folder_path, "课程");
+        assert!(second.get("photo").is_none());
+        mock.roots
+            .lock()
+            .unwrap()
+            .insert("/菠萝早教".into(), json!({}));
+        assert!(matches!(
+            cloud.refresh_catalog(Some(second.revision)).await,
+            Err(QuarkCloudError::RootNotFound)
+        ));
+        assert!(Arc::ptr_eq(&second, &cloud.cached_catalog().await.unwrap()));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn 早教根查询认证限流或接口异常不降级也不重试() {
+        let (mock, server) = start_mock_quark().await;
+        let dir = tempdir().unwrap();
+        let cloud = mock_cloud(&mock, &dir.path().join("cookie.txt")).await;
+        for (status, expected) in [
+            (401, QuarkCloudError::Unauthorized),
+            (429, QuarkCloudError::RateLimited),
+            (500, QuarkCloudError::Unavailable),
+        ] {
+            mock.path_requests.lock().unwrap().clear();
+            mock.roots
+                .lock()
+                .unwrap()
+                .insert("/菠萝早教".into(), json!(status));
+            assert_eq!(cloud.load_catalog().await.err(), Some(expected));
+            assert_eq!(mock.path_requests.lock().unwrap().len(), 2);
+            assert!(cloud.cached_catalog().await.is_none());
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn 早教只收录视频并按相对目录文件名和标识自然排序() {
+        let (mock, server) = start_mock_quark().await;
+        let dir = tempdir().unwrap();
+        let cloud = mock_cloud(&mock, &dir.path().join("cookie.txt")).await;
+        mock.roots
+            .lock()
+            .unwrap()
+            .insert("/菠萝早教".into(), json!({"fid":"early"}));
+        mock.directories.lock().unwrap().extend([
+            (
+                "early".into(),
+                json!([
+                    {"fid":"ten","file_name":"第10课","dir":true},
+                    {"fid":"two","file_name":"第2课","dir":true},
+                    {"fid":"skip","file_name":"插图.png","file_type":1},
+                    {"fid":"root-video","file_name":".mp4","file_type":1}
+                ]),
+            ),
+            (
+                "ten".into(),
+                json!([{"fid":"last","file_name":"复习.mov","file_type":1}]),
+            ),
+            (
+                "two".into(),
+                json!([{"fid":"nested","file_name":"动画","dir":true}]),
+            ),
+            (
+                "nested".into(),
+                json!([
+                    {"fid":"z","file_name":"第10集.mkv","file_type":1},
+                    {"fid":"b","file_name":"第2集.MP4","file_type":1},
+                    {"fid":"a","file_name":"第2集.MP4","file_type":1},
+                    {"fid":"c","file_name":"第2集.mp4","file_type":1}
+                ]),
+            ),
+        ]);
+        let snapshot = cloud.load_catalog().await.unwrap();
+        assert_eq!(snapshot.videos.len(), 1);
+        assert_eq!(snapshot.photos.len(), 1);
+        assert_eq!(snapshot.entries.len(), 8);
+        assert!(snapshot.get("skip").is_none());
+        assert_eq!(snapshot.get("video").unwrap().folder_path, "");
+        let videos: Vec<_> = snapshot
+            .early_learning_videos
+            .iter()
+            .map(|v| (v.item.id.as_str(), v.folder_path.as_str(), v.title.as_str()))
+            .collect();
+        assert_eq!(
+            videos,
+            [
+                ("root-video", "", ".mp4"),
+                ("a", "第2课/动画", "第2集"),
+                ("b", "第2课/动画", "第2集"),
+                ("c", "第2课/动画", "第2集"),
+                ("z", "第2课/动画", "第10集"),
+                ("last", "第10课", "复习"),
+            ]
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn 跨根重复文件取最后归属且目录移动递增代次并共用直连租约() {
+        let (mock, server) = start_mock_quark().await;
+        let dir = tempdir().unwrap();
+        let cloud = mock_cloud(&mock, &dir.path().join("cookie.txt")).await;
+        let first = cloud.load_catalog().await.unwrap();
+        mock.roots
+            .lock()
+            .unwrap()
+            .insert("/菠萝早教".into(), json!({"fid":"early"}));
+        // 两个根返回同名同大小同时间的同一文件，仅归属改变。
+        let moved = cloud.refresh_catalog(Some(first.revision)).await.unwrap();
+        assert_eq!(moved.generation, first.generation + 1);
+        assert_eq!(moved.entries.len(), 2);
+        assert_eq!(moved.index_by_id.len(), 2);
+        assert!(moved.videos.is_empty());
+        assert_eq!(moved.photos.len(), 1);
+        assert_eq!(moved.early_learning_videos.len(), 1);
+        assert_eq!(moved.early_learning_videos[0].item.id, "video");
+        assert_eq!(
+            moved.get("video").unwrap().scope,
+            QuarkCatalogScope::EarlyLearning
+        );
+        assert_eq!(
+            cloud
+                .find_media(CloudMediaKind::Video, "video")
+                .await
+                .unwrap(),
+            None
+        );
+        let repeated = cloud.refresh_catalog(Some(moved.revision)).await.unwrap();
+        assert_eq!(repeated.generation, moved.generation);
+        mock.directories.lock().unwrap().insert(
+            "early".into(),
+            json!([{"fid":"child","dir":true,"file_name":"新目录"}]),
+        );
+        let nested = cloud
+            .refresh_catalog(Some(repeated.revision))
+            .await
+            .unwrap();
+        assert_eq!(nested.generation, moved.generation + 1);
+        assert_eq!(nested.get("video").unwrap().folder_path, "新目录");
+        let media = huawei_mp4();
+        mock.responses.lock().unwrap().extend([
+            full_probe(media.clone()),
+            partial_response("bytes 48-175/9437184", media[48..].to_vec()),
+        ]);
+        let edge = cloud.edge_lease("video", false).await.unwrap();
+        let android = cloud.android_lease("video", false).await.unwrap();
+        assert_eq!(edge.playable_size, 48);
+        assert_eq!(android.playable_size, 48);
+        assert_eq!(
+            *mock.media_ranges.lock().unwrap(),
+            ["bytes=0-1048575", "bytes=48-175"]
+        );
+        server.abort();
+    }
+
     #[tokio::test]
     async fn 目录换签和乱序不改变代次而业务变化递增() {
         let (mock, server) = start_mock_quark().await;
@@ -2641,7 +3070,8 @@ mod tests {
         entries[1] = entries[0].clone();
         assert_eq!(cloud.publish_catalog(entries.clone()).await.generation, 4);
         entries.pop();
-        assert_eq!(cloud.publish_catalog(entries).await.generation, 5);
+        assert_eq!(cloud.publish_catalog(entries).await.generation, 4);
+        assert_eq!(cloud.publish_catalog(vec![]).await.generation, 5);
         server.abort();
     }
 
@@ -3347,6 +3777,8 @@ mod tests {
         let cloud = mock_cloud(&mock, &directory.path().join("cookie.txt")).await;
         cloud
             .publish_catalog(vec![QuarkMediaEntry {
+                scope: QuarkCatalogScope::Cloud,
+                folder_path: String::new(),
                 item: CloudMediaItem {
                     id: "video".to_owned(),
                     file_name: "VID_20261219_164417.mp4".to_owned(),

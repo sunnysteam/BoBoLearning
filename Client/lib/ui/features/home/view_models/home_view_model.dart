@@ -31,13 +31,18 @@ class HomeViewModel extends ChangeNotifier {
   int? _accountId;
   int _sessionGeneration = 0;
   int _requestSequence = 0;
+  String? _etag;
+  bool _hasSnapshot = false;
 
+  VideoRepository get repository => _repository;
   HomeLoadState get state => _state;
   List<VideoItem> get items => _items;
   List<VideoFolderGroup> get groups => _groups;
   String? get errorMessage => _errorMessage;
   String? get transientMessage => _transientMessage;
   bool get isRefreshing => _isRefreshing;
+  @visibleForTesting
+  String? get etag => _etag;
 
   /// 绑定当前登录账号；账号变化或登出时清空早教列表，避免复用已吊销的认证头。
   void setAccount(int? accountId) {
@@ -54,6 +59,8 @@ class HomeViewModel extends ChangeNotifier {
     _requestSequence += 1;
     _items = const [];
     _groups = const [];
+    _etag = null;
+    _hasSnapshot = false;
     _errorMessage = null;
     _transientMessage = null;
     _isRefreshing = false;
@@ -91,14 +98,36 @@ class HomeViewModel extends ChangeNotifier {
     final generation = _sessionGeneration;
     final sequence = ++_requestSequence;
     try {
-      final result = await _repository.fetchVideos();
-      if (_isStaleRequest(generation, sequence)) {
-        return;
+      final conditionalRepository = _repository is ConditionalVideoRepository ? _repository : null;
+      if (conditionalRepository != null) {
+        final requestEtag = _hasSnapshot && _etag != null && _etag!.isNotEmpty ? _etag : null;
+        var result = await conditionalRepository.fetchVideosConditional(ifNoneMatch: requestEtag);
+        if (_isStaleRequest(generation, sequence)) {
+          return;
+        }
+        if (result.notModified) {
+          if (_hasSnapshot) {
+            _etag = result.etag ?? _etag;
+            _errorMessage = null;
+            _state = _items.isEmpty ? HomeLoadState.empty : HomeLoadState.ready;
+            return;
+          }
+          result = await conditionalRepository.fetchVideosConditional();
+          if (_isStaleRequest(generation, sequence)) {
+            return;
+          }
+          if (result.notModified || result.items == null) {
+            throw const VideoApiException('视频列表返回了意外的 304 响应');
+          }
+        }
+        _applyFetched(result.items ?? const [], etag: result.etag);
+      } else {
+        final result = await _repository.fetchVideos();
+        if (_isStaleRequest(generation, sequence)) {
+          return;
+        }
+        _applyFetched(result, etag: null);
       }
-      _items = List.unmodifiable(result);
-      _groups = _groupByFolder(_items);
-      _errorMessage = null;
-      _state = _items.isEmpty ? HomeLoadState.empty : HomeLoadState.ready;
     } on VideoApiException catch (error) {
       if (_isStaleRequest(generation, sequence)) {
         return;
@@ -120,6 +149,15 @@ class HomeViewModel extends ChangeNotifier {
         _notify();
       }
     }
+  }
+
+  void _applyFetched(List<VideoItem> result, {required String? etag}) {
+    _items = List.unmodifiable(result);
+    _groups = _groupByFolder(_items);
+    _hasSnapshot = true;
+    _etag = etag;
+    _errorMessage = null;
+    _state = _items.isEmpty ? HomeLoadState.empty : HomeLoadState.ready;
   }
 
   List<VideoFolderGroup> _groupByFolder(List<VideoItem> items) {

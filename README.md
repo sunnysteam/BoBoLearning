@@ -1,6 +1,6 @@
 # 菠萝乐园
 
-菠萝乐园是一个面向儿童的轻量内容应用，首页包含菠萝早教、菠萝视频和菠萝相册三个分类。菠萝早教由 Rust 服务自动发现新增 MP4；菠萝视频和菠萝相册由 Service 安全接入夸克网盘的 `/菠萝乐园`，图片由 Service 代理，视频按平台支持 Android 临时直连、Web Cloudflare 边缘中转与 Service 代理回退，并自动续期 Cookie。客户端统一提供响应式内容网格、视频播放和图片大图浏览。
+菠萝乐园是一个面向儿童的轻量内容应用，首页包含菠萝早教、菠萝视频和菠萝相册三个分类，全部内容由 Service 安全接入夸克网盘：`/菠萝早教` 目录中的视频按子文件夹自动分组为“菠萝早教”，`/菠萝乐园` 目录中的视频和图片分别进入“菠萝视频”和“菠萝相册”。图片与缩略图由 Service 代理，视频按平台支持 Android 临时直连、Web Cloudflare 边缘中转与 Service 代理回退，并自动续期 Cookie。客户端统一提供响应式内容网格、视频播放和图片大图浏览。
 
 视频详情与相册共用暗色沉浸工具栏和轻量圆形按钮。视频使用静态封面模糊背景，底部显示文件名、限宽播放控件和全屏按钮；Web 使用浏览器原生全屏，Android 使用沉浸式系统全屏，退出后恢复普通布局。手机上下滑切换视频，照片仍左右滑，桌面均提供左右按钮；视频播放完成后在当前分类内自动续播下一条，最后一条不循环。Web 对结束、缓冲和重播反馈做互斥处理，并关闭视频控制层透明度过渡，避免播放结束时出现图层残影。
 
@@ -32,20 +32,16 @@ docker compose down
 - Client 使用 Nginx 托管 Web，并把同源 `/api`、`/healthz` 代理到 Service。
 - Web 与 Android 首次访问需要登录；首次启动初始化一个基线账号，管理员可在 SQLite 中追加少量账号。Web 使用 HttpOnly Cookie，Android 使用本地保存的长期会话令牌。
 - 宿主机 `Service/data` 可写映射到容器 `/app/data`，SQLite 数据库不会进入镜像或 Git；数据库同时保存 Argon2 用户密码哈希和会话令牌摘要。
-- 宿主机 `Service/media` 作为新增内容收件箱映射到容器 `/app/media`，媒体不会进入镜像。
 - 宿主机 `Service/updates` 只读映射到容器 `/app/updates`，升级 APK 不会进入镜像。
 - 宿主机 `Service/quark-auth` 可写映射到容器独立授权目录，Cookie 不会进入镜像或 Git。
-- 自动封面保存在 Docker 命名卷 `/app/cover-cache`，不会修改宿主机媒体文件。
-- HLS/CMAF 正式资产由宿主机 `Service/hls-cache` 映射到 `/app/hls-cache`，可直接查看、备份和迁移。正式 Compose 默认处理收件箱中的全部新增视频；将 `BOBO_HLS_PREWARM_LIMIT` 设为正整数可限制单次排队数量。
 - 两个容器均以非 root 用户运行，根文件系统只读，并禁用新增权限。
-- 容器每 10 秒进行一次兜底扫描；文件系统事件正常时会更快更新。
 - 前端健康检查地址为 <http://localhost:5170/healthz>，后端直连健康检查地址为 <http://localhost:5171/healthz>。
 
 ## 私有用户访问与 SQLite
 
 部署配置中的 `BOBO_INITIAL_USERNAME` 与 `BOBO_INITIAL_PASSWORD` 用于首次创建基线账号。密码只在初始化时生成 Argon2 哈希，数据库不会保存明文；同名账号已存在时，后续修改环境变量不会覆盖密码。管理员可直接向 SQLite 追加少量账号，但当前没有自主注册、找回密码和用户管理入口。登录页不会预填固定账号，账号和密码初始均为空。
 
-默认会话有效期为 180 天，可通过 `BOBO_SESSION_DAYS` 调整。Web 登录会获得 `Secure + HttpOnly + SameSite=Lax` Cookie，令牌不写入浏览器持久存储，API、原生视频和 HLS 子请求统一依赖 Cookie；Android 保存后端会话令牌，并为本站 API、图片和代理视频添加 Bearer Token。受保护媒体只允许私有缓存，连续失败登录会渐进等待，正常登录不需要验证码。
+默认会话有效期为 180 天，可通过 `BOBO_SESSION_DAYS` 调整。Web 登录会获得 `Secure + HttpOnly + SameSite=Lax` Cookie，令牌不写入浏览器持久存储，API 与代理视频统一依赖 Cookie；Android 保存后端会话令牌，并为本站 API、图片和代理视频添加 Bearer Token。受保护媒体只允许私有缓存，连续失败登录会渐进等待，正常登录不需要验证码。
 
 `Service/data` 必须由 Service 容器用户 `10001:10001` 写入。备份时应把 `bobo.db`、`bobo.db-wal` 和 `bobo.db-shm` 视为同一份数据；更稳妥的方式是先停止 Service 再复制整个目录。不要把该目录提交 Git，也不要烘焙进镜像。
 
@@ -55,73 +51,16 @@ docker compose down
 
 `GET /api/v1/comments/count` 读取数量，`GET /api/v1/comments` 返回当前资源的完整 `items/total` 列表，`POST /api/v1/comments` 发表或回复；均复用现有会话鉴权。资源键为 `category/source/mediaId`，发送正文 `content` 限 1–500 字，回复使用 `parentId`，`requestId` 用于幂等重试。作者由服务端会话确定，客户端不能指定作者。
 
-服务启动会事务升级 SQLite 至结构版本 4，保留用户、昵称、会话和收藏。评论和回复随数据库持久化；发布前应备份数据库，回滚旧服务也需要对应的数据库备份。
+服务启动会事务升级 SQLite 至结构版本 5，保留用户、昵称、会话和收藏。评论和回复随数据库持久化；发布前应备份数据库，回滚旧服务也需要对应的数据库备份。
 
-## 投放新增视频
+## 投放内容（夸克网盘）
 
-`Service/media` 是新增内容收件箱。一个文件夹内可以放多个视频，也可以创建任意层级的子文件夹。封面图片是可选的：
+所有内容均直接存放在夸克网盘中，不再依赖本地媒体扫描或 FFmpeg HLS 转码：
 
-```text
-Service/media/
-├── 动物世界/
-│   ├── 01-认识小猫.mp4
-│   ├── 01-认识小猫.webp
-│   └── 02-认识小狗.mp4        # 无图片时自动截取封面
-└── 颜色启蒙/
-    └── 01-认识红色.mp4
-```
+- **`/菠萝早教`**（由 `BOBO_QUARK_EARLY_LEARNING_PATH` 配置）：递归读取其中的视频文件，每个子文件夹自动成为首页书架分类，嵌套目录显示完整相对路径（如 `启蒙/英语`），根目录视频归入“未分类”；视频与文件夹按自然序号升序排列。
+- **`/菠萝乐园`**（由 `BOBO_QUARK_ROOT_PATH` 配置）：递归读取其中的视频和图片，视频进入“菠萝视频”，图片进入“菠萝相册”，按展示名倒序排列。
 
-每个包含视频的文件夹会自动成为首页分类，嵌套目录显示完整相对路径，例如 `启蒙/英语`；直接放在媒体根目录的视频统一显示在“未分类”。播放器上下滑只切换当前文件夹中的视频，不会跨分类串播。
-
-首页的每个分类可独立横向滚动，最多占用 5 个位置。分类不超过 4 个视频时全部显示；超过 4 个时首页显示前 4 个视频，第 5 个位置显示“查看更多”。点击后进入带返回键的完整文件夹页面，以响应式网格平铺该分类的全部视频。首次加载期间会显示与分类书架结构一致的骨架屏。
-
-视频支持 `.mp4`；人工封面支持 `.webp`、`.png`、`.jpg`、`.jpeg`，必须与视频位于同一文件夹且基础文件名完全相同。人工封面始终优先；缺少人工封面时，后端默认截取第 3 秒画面并生成 `640×360` WebP，短视频会回退到首帧。截帧失败时使用应用默认封面，视频仍会进入列表。
-
-文件复制完成后，默认在 15 秒内自动反映到列表，无需重启容器。HLS 分片、正式封面和 `asset.json` 完整发布后，服务会删除对应源 MP4 和同名人工封面；转码失败时保留源文件。网页已经打开时，请下拉刷新或刷新浏览器以获取新列表。
-
-新转码的正式资产保存在 `Service/hls-cache/{原分类文件夹}/{视频ID}/{版本}/`；嵌套分类保留完整层级，根目录视频写入 `未分类/`。每个版本包含 `index.m3u8`、`init.mp4`、`seg_*.m4s`、封面和 `asset.json`。服务重启后从元数据恢复目录，不会重新转码已有内容；视频 ID、版本和播放 URL 不因资产整理而变化。该目录是清理源文件后的内容权威来源，必须纳入备份。
-
-```text
-Service/hls-cache/
-├── 佩奇教你说英语 幼儿早教英语启蒙动画（全23集）【中英双语】/
-│   └── {视频ID}/{版本}/...
-├── 贝乐虎早教儿歌动画合集209课/
-│   └── {视频ID}/{版本}/...
-└── 未分类/
-    └── {视频ID}/{版本}/...
-```
-
-### 整理旧版转码目录
-
-新版服务兼容旧的 `{视频ID}/{版本}/`，不会在启动时擅自搬动正式资产。旧资产需执行一次显式整理；工具只移动完整视频目录，不复制重转、不修改元数据、不合并、不覆盖。目标已存在、内容不完整或路径不安全时拒绝执行。
-
-先使用包含本次修改的新版可执行文件做只读预览（本地在 `Service` 目录执行）：
-
-```powershell
-cargo run --locked -- --migrate-hls-folders ./hls-cache
-```
-
-生产整理顺序：构建新版 `bobo-learning-service:0.2.5` 镜像 → 停止旧 Service → 备份完整 `Service/hls-cache` 并核对备份 → 使用新版工具预览 → 执行整理 → 启动新版 Service。**不要在旧 Service 运行期间整理；旧版 Service 不能识别分类后的目录。** 本功能只涉及 Service，不要求重新发布 Web 或 Android。可先在仓库根目录执行 `docker build -f Service/Dockerfile -t bobo-learning-service:0.2.5 .` 准备镜像。
-
-Compose 已指向包含本次修改的新版镜像时，在部署根目录执行：
-
-```sh
-docker compose stop service
-# 在此完成整个资产库的独立备份并核对；不能仅备份元数据。
-docker compose run --rm --no-deps service --migrate-hls-folders /app/hls-cache
-docker compose run --rm --no-deps service --migrate-hls-folders /app/hls-cache --apply --service-stopped
-docker compose up -d --no-build service
-```
-
-执行前后逐文件核验 SHA-256 和长度，持久化日志为资产库根目录的 `.hls-folder-migration-*.jsonl`；异常时尝试按相反顺序回移，禁止覆盖。进程被强制中断时可能新旧目录并存，新版服务仍可读取两种布局，停服后可再次预览继续整理。若需要回滚到旧 Service，必须先根据备份或整理日志恢复旧目录布局。日志和锁文件不要在任务运行时删除。
-
-整理后可按分类整体管理。下架前先停止服务，将明确选中的分类目录移到 **`hls-cache` 之外的备份目录**，再启动服务、刷新客户端确认；保留备份比直接删除更安全。仅在资产库内部改分类名不受支持（分类名须与 `asset.json` 原路径一致）；不要把备份留在库内，也不要删除仍在转码的目录。在线资产变化同时由文件事件和默认 10 秒周期扫描同步；删除源文件已清理的正式资产无法自动恢复。
-
-查看自动发现日志：
-
-```powershell
-docker compose logs --follow service
-```
+两个目录均复用同一套夸克三路播放与缓存协商链路（Android 临时直连、Web Cloudflare EdgeRelay 边缘中转与 Service 代理回退、华为 MP4 尾部裁剪、ETag/304 条件刷新）。
 
 ## 夸克网盘视频和相册的排序
 
@@ -150,6 +89,7 @@ docker compose logs --follow service
 BOBO_QUARK_AUTH_HOST_PATH=./Service/quark-auth
 BOBO_QUARK_ENABLED=true
 BOBO_QUARK_ROOT_PATH=/菠萝乐园
+BOBO_QUARK_EARLY_LEARNING_PATH=/菠萝早教
 BOBO_QUARK_CACHE_SECS=60
 BOBO_QUARK_LINK_CACHE_SECS=120
 ```
@@ -168,19 +108,16 @@ BOBO_DATA_HOST_PATH=./Service/data
 BOBO_INITIAL_USERNAME=yxb
 BOBO_INITIAL_PASSWORD=请设置实际密码
 BOBO_SESSION_DAYS=180
-BOBO_MEDIA_HOST_PATH=G:/BoBoMedia
-BOBO_HLS_HOST_PATH=G:/BoBoHlsAssets
 BOBO_UPDATE_HOST_PATH=G:/BoBoUpdates
 BOBO_QUARK_AUTH_HOST_PATH=./Service/quark-auth
-BOBO_COVER_CAPTURE_SECS=3
-BOBO_HLS_PREWARM_LIMIT=0
+BOBO_QUARK_ENABLED=true
+BOBO_QUARK_ROOT_PATH=/菠萝乐园
+BOBO_QUARK_EARLY_LEARNING_PATH=/菠萝早教
 ```
 
 APK 与 Web 的默认正式服务根地址均为 `https://wx.jiayuntong.com:5172/server/`，客户端会自动补齐 `api/v1/`。外层 Nginx 的 `/server/` 会去掉此前缀并转发到 Rust Service。`BOBO_PUBLIC_API_BASE_URL` 可在构建 Web 镜像时覆盖该地址。
 
-`BOBO_DATA_HOST_PATH`、`BOBO_MEDIA_HOST_PATH`、`BOBO_HLS_HOST_PATH`、`BOBO_UPDATE_HOST_PATH` 和 `BOBO_QUARK_AUTH_HOST_PATH` 必须指向已经存在的目录。Compose 不会替你创建目录，路径错误会直接启动失败，从而避免误挂载空目录。Windows Docker Desktop 需允许 Docker 访问对应盘符。
-
-自动封面中间缓存由 Compose 命名卷 `cover-cache` 持久化；HLS/CMAF 正式资产使用 `BOBO_HLS_HOST_PATH` 指向的宿主机目录。`docker compose down --volumes` 只会删除自动封面缓存，不会删除正式资产 bind mount。
+`BOBO_DATA_HOST_PATH`、`BOBO_UPDATE_HOST_PATH` 和 `BOBO_QUARK_AUTH_HOST_PATH` 必须指向已经存在的目录。Compose 不会替你创建目录，路径错误会直接启动失败，从而避免误挂载空目录。Windows Docker Desktop 需允许 Docker 访问对应盘符。
 
 Compose 为本项目的默认 bridge 网络固定使用 `1400` MTU，用于兼容部分服务器经 Docker NAT 访问云端 HTTPS 时的 TLS 握手分片问题；该设置仅作用于本项目网络，不修改 Docker 全局网络配置。
 
@@ -229,7 +166,7 @@ Invoke-RestMethod https://wx.jiayuntong.com:5172/server/api/v1/app-updates/lates
 
 ## 本地开发
 
-先安装 FFmpeg 并确保 `ffmpeg` 位于 `PATH`。Flutter Web 与 Rust Service 本地开发时分别启动：
+Flutter Web 与 Rust Service 本地开发时分别启动：
 
 ```powershell
 cd Client
@@ -243,7 +180,7 @@ $env:BOBO_INITIAL_PASSWORD='请设置本地测试密码'
 cargo run
 ```
 
-Service 容器内部默认监听 `0.0.0.0:8080`，本地数据库为 `Service/data/bobo.db`，本地媒体目录为 `Service/media`，自动封面缓存为 `Service/cover-cache`，HLS/CMAF 缓存为 `Service/hls-cache`，升级包目录为 `Service/updates`。可通过 `BOBO_BIND`、`BOBO_DATABASE_PATH`、`BOBO_INITIAL_USERNAME`、`BOBO_INITIAL_PASSWORD`、`BOBO_SESSION_DAYS`、`BOBO_CORS_ORIGINS`、`BOBO_MEDIA_DIR`、`BOBO_COVER_CACHE_DIR`、`BOBO_HLS_CACHE_DIR`、`BOBO_HLS_PREWARM_LIMIT`、`BOBO_UPDATE_DIR`、`BOBO_DEFAULT_COVER_PATH`、`BOBO_FFMPEG_BIN`、`BOBO_COVER_CAPTURE_SECS`、`BOBO_SCAN_DEBOUNCE_MS` 和 `BOBO_SCAN_INTERVAL_SECS` 覆盖。
+Service 容器内部默认监听 `0.0.0.0:8080`，本地数据库为 `Service/data/bobo.db`，升级包目录为 `Service/updates`，夸克 Cookie 文件为 `Service/quark-auth/cookie.txt`。可通过 `BOBO_BIND`、`BOBO_DATABASE_PATH`、`BOBO_INITIAL_USERNAME`、`BOBO_INITIAL_PASSWORD`、`BOBO_SESSION_DAYS`、`BOBO_CORS_ORIGINS`、`BOBO_UPDATE_DIR`、`BOBO_QUARK_ENABLED`、`BOBO_QUARK_ROOT_PATH`、`BOBO_QUARK_EARLY_LEARNING_PATH`、`BOBO_QUARK_COOKIE_PATH`、`BOBO_QUARK_CACHE_SECS` 和 `BOBO_QUARK_LINK_CACHE_SECS` 覆盖。
 
 ## 验收命令
 
@@ -265,7 +202,6 @@ cd ..
 docker compose config
 docker compose build
 docker compose up -d
-docker compose exec service ffmpeg -version
 ```
 
 `build-web-release.ps1` 默认使用 WebAssembly 构建并保留 JavaScript 回退，会为本次 Web 构建生成统一的 14 位时间戳：启动入口使用 `flutter_bootstrap.js?v=时间戳`，Wasm、支持运行时与回退主程序分别重命名为 `main.时间戳.dart.wasm`、`main.时间戳.dart.mjs` 和 `main.时间戳.dart.js`，同时清理 Flutter Service Worker 中可能存在的固定名引用。Flutter 的字体、资源清单、图片与着色器同步复制到 `build-assets/时间戳/assets/`，启动配置通过 `assetBase` 指向该版本目录，避免新主程序复用旧图标字体子集；原 `assets/` 保留供独立下载页使用。这样每次发布的主程序和静态资源 URL 都独立，浏览器不会误用上一个版本。CanvasKit、skwasm 等 Flutter 渲染资源随站点同源发布，不依赖国内网络不稳定的 `www.gstatic.com`。Client Nginx 为 Flutter 页面发送 COOP/COEP 响应头，并分别以 `application/wasm` 和 `application/javascript` 提供 `.wasm`、`.mjs` 文件，使支持 WasmGC 的 Chromium 浏览器启用 skwasm 多线程渲染；不支持的浏览器自动使用 JavaScript/CanvasKit 回退。Docker 镜像构建也会执行同一套版本化逻辑；如需可复现构建，可通过 `WEB_BUILD_TIMESTAMP` 构建参数显式指定时间戳。

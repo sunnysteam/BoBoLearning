@@ -272,7 +272,7 @@ class _UnusedPlaybackControllerFactory implements PlaybackControllerFactory {
   const _UnusedPlaybackControllerFactory();
 
   @override
-  PlaybackController create(Uri streamUri, {Uri? hlsUri}) {
+  PlaybackController create(Uri streamUri) {
     throw StateError('本测试不应创建播放器');
   }
 }

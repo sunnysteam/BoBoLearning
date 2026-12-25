@@ -9,17 +9,13 @@ import 'package:http/http.dart' as http;
 import '../../../../support/favorites_harness.dart';
 
 void main() {
-  final ref = FavoriteRef(category: FavoriteCategory.earlyLearning, source: 'local', mediaId: '1');
+  final ref = FavoriteRef(category: FavoriteCategory.earlyLearning, source: 'quark', mediaId: '1');
   final item = FavoriteItem(ref: ref, title: '测试内容', createdAt: DateTime(2026));
 
   test('收藏模型按三类解析且写请求不包含地址或用户编号', () {
     final config = AppConfig(apiBaseUri: Uri.parse('https://service.test/api/v1/'));
     for (final category in FavoriteCategory.values) {
-      final json = FavoritesHarness.record(
-        category.value,
-        category == FavoriteCategory.earlyLearning ? 'local' : 'quark',
-        '1',
-      );
+      final json = FavoritesHarness.record(category.value, 'quark', '1');
       final entry = FavoriteItem.fromJson(json, config);
       expect(entry.ref.category, category);
       expect(entry.ref.toJson().keys, unorderedEquals(['category', 'source', 'mediaId']));
@@ -80,7 +76,7 @@ void main() {
     h.model.setAccount(3);
     h.readGate!.complete(
       FavoritesHarness.reply({
-        'items': [FavoritesHarness.record('early_learning', 'local', '1')],
+        'items': [FavoritesHarness.record('early_learning', 'quark', '1')],
       }),
     );
     await read;

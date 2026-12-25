@@ -19,7 +19,7 @@ class PlayerPage extends StatefulWidget {
     this.desktopNavigationEnabled = kIsWeb,
     this.fullscreenController,
     this.favoriteCategory = FavoriteCategory.earlyLearning,
-    this.favoriteSource = 'local',
+    this.favoriteSource = 'quark',
     super.key,
   });
 
@@ -752,6 +752,9 @@ class _PlayerPageState extends State<PlayerPage> {
   Widget _buildCenterFeedback() {
     final controller = widget.viewModel.currentController;
     if (controller == null) {
+      if (widget.viewModel.currentErrorMessage != null) {
+        return const KeyedSubtree(key: ValueKey('中央反馈-隐藏'), child: SizedBox.shrink());
+      }
       return const IgnorePointer(
         child: Center(child: _LoadingFeedback(message: '正在准备视频…')),
       );
@@ -858,7 +861,9 @@ class _VideoPage extends StatelessWidget {
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 1440),
           child: controller == null
-              ? _cover()
+              ? (errorMessage != null
+                    ? _VideoError(message: errorMessage!, onRetry: onRetry)
+                    : _cover())
               : _PlaybackStateSelector<({bool isInitialized, double aspectRatio, String? error})>(
                   controller: controller!,
                   selector: (snapshot) => (

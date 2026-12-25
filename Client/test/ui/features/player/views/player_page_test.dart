@@ -665,6 +665,30 @@ void main() {
     expect(find.byKey(const Key('中央播放按钮')), findsNothing);
     expect(find.byKey(const Key('视频错误重试按钮')), findsOneWidget);
   });
+
+  testWidgets('初始化超时移除控制器后展示超时错误与重新加载按钮，不卡在准备态', (tester) async {
+    final neverInit = Completer<void>();
+    final controller = _ControllablePlaybackController(initializeGate: neverInit);
+    final viewModel = PlayerViewModel(
+      items: [_video('1', '超时的视频')],
+      initialIndex: 0,
+      initializationTimeout: const Duration(milliseconds: 20),
+      controllerFactory: _FixedPlaybackControllerFactory(controller),
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.light,
+        home: PlayerPage(viewModel: viewModel),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(viewModel.currentController, isNull);
+    expect(find.text('正在准备视频…'), findsNothing);
+    expect(find.text('视频加载超时，请检查网络后重新加载'), findsOneWidget);
+    expect(find.byKey(const Key('视频错误重试按钮')), findsOneWidget);
+  });
 }
 
 double _mediaActionsOpacity(WidgetTester tester) =>
@@ -696,7 +720,7 @@ class _FixedPlaybackControllerFactory implements PlaybackControllerFactory {
   final PlaybackController controller;
 
   @override
-  PlaybackController create(Uri streamUri, {Uri? hlsUri}) => controller;
+  PlaybackController create(Uri streamUri) => controller;
 }
 
 class _SequencePlaybackControllerFactory implements PlaybackControllerFactory {
@@ -707,7 +731,7 @@ class _SequencePlaybackControllerFactory implements PlaybackControllerFactory {
   final List<_ControllablePlaybackController> controllers = [];
 
   @override
-  PlaybackController create(Uri streamUri, {Uri? hlsUri}) {
+  PlaybackController create(Uri streamUri) {
     final index = controllers.length;
     final controller = _ControllablePlaybackController(
       playGate: index < playGates.length ? playGates[index] : null,
@@ -720,12 +744,14 @@ class _SequencePlaybackControllerFactory implements PlaybackControllerFactory {
 
 class _ControllablePlaybackController extends PlaybackController {
   _ControllablePlaybackController({
+    this.initializeGate,
     this.playGate,
     this.pauseGate,
     this.releaseGate,
     this.videoSize = const Size(1920, 1080),
   });
 
+  final Completer<void>? initializeGate;
   final Completer<void>? playGate;
   final Completer<void>? pauseGate;
   final Completer<void>? releaseGate;
@@ -770,6 +796,7 @@ class _ControllablePlaybackController extends PlaybackController {
 
   @override
   Future<void> initialize() async {
+    await initializeGate?.future;
     _snapshot = PlaybackSnapshot(
       isInitialized: true,
       isPlaying: false,

@@ -1,6 +1,9 @@
+import 'package:bobo_learning/domain/models/favorite_item.dart';
 import 'package:bobo_learning/ui/core/app_theme.dart';
 import 'package:bobo_learning/ui/core/playful_backdrop.dart';
 import 'package:bobo_learning/ui/core/split_glass_header.dart';
+import 'package:bobo_learning/ui/features/cloud/services/cloud_video_item.dart';
+import 'package:bobo_learning/ui/features/comments/widgets/comments_scope.dart';
 import 'package:bobo_learning/ui/features/home/view_models/home_view_model.dart';
 import 'package:bobo_learning/ui/features/home/views/folder_page.dart';
 import 'package:bobo_learning/ui/features/home/widgets/video_card.dart';
@@ -82,14 +85,44 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Future<void> _openPlayer(VideoFolderGroup group, int index) async {
+    final sourceItems = group.items;
+    final comments = CommentsScope.maybeOf(context);
+    if (comments != null && sourceItems.isNotEmpty) {
+      final start = (index - 2).clamp(0, sourceItems.length - 1);
+      final end = (index + 2).clamp(0, sourceItems.length - 1);
+      for (var itemIndex = start; itemIndex <= end; itemIndex += 1) {
+        final video = sourceItems[itemIndex];
+        if (video.commentCount > 0) {
+          comments
+              .thread(
+                FavoriteRef(
+                  category: FavoriteCategory.earlyLearning,
+                  source: video.source,
+                  mediaId: video.id,
+                ),
+              )
+              .seedCount(video.commentCount);
+        }
+      }
+    }
+    final repository = widget.viewModel.repository;
     final playerViewModel = PlayerViewModel(
-      items: group.items,
+      items: sourceItems.map(createEarlyLearningVideoItem).toList(growable: false),
       initialIndex: index,
       controllerFactory: widget.playbackControllerFactory,
+      itemResolver: (itemIndex, _) =>
+          resolveEarlyLearningVideoItem(sourceItems[itemIndex], repository),
+      initializationTimeout: const Duration(seconds: 45),
     );
-    await Navigator.of(
-      context,
-    ).push<void>(MaterialPageRoute<void>(builder: (_) => PlayerPage(viewModel: playerViewModel)));
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => PlayerPage(
+          viewModel: playerViewModel,
+          favoriteCategory: FavoriteCategory.earlyLearning,
+          favoriteSource: sourceItems[index].source,
+        ),
+      ),
+    );
     if (mounted) {
       await widget.viewModel.refresh(silent: true);
     }
@@ -102,6 +135,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           folderName: group.displayName,
           items: group.items,
           playbackControllerFactory: widget.playbackControllerFactory,
+          videoRepository: widget.viewModel.repository,
         ),
       ),
     );
@@ -945,7 +979,7 @@ class _EmptyState extends StatelessWidget {
               Text('故事正在赶来的路上', style: Theme.of(context).textTheme.headlineMedium),
               const SizedBox(height: 12),
               Text(
-                '把视频和同名封面放进资源文件夹，\n它们很快就会出现在这里。',
+                '把视频放进“我的网盘/菠萝早教”，\n它们很快就会出现在这里。',
                 textAlign: TextAlign.center,
                 style: Theme.of(context).textTheme.bodyLarge?.copyWith(color: AppColors.mutedInk),
               ),

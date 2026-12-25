@@ -10,14 +10,13 @@ class VideoPlayerControllerFactory implements ConfigurablePlaybackControllerFact
   const VideoPlayerControllerFactory();
 
   @override
-  PlaybackController create(Uri streamUri, {Uri? hlsUri}) {
-    return createWithOptions(streamUri, hlsUri: hlsUri);
+  PlaybackController create(Uri streamUri) {
+    return createWithOptions(streamUri);
   }
 
   @override
   PlaybackController createWithOptions(
     Uri streamUri, {
-    Uri? hlsUri,
     Map<String, String> httpHeaders = const <String, String>{},
     int? sourceLengthBytes,
     Uri? fallbackStreamUri,
@@ -25,7 +24,6 @@ class VideoPlayerControllerFactory implements ConfigurablePlaybackControllerFact
   }) {
     return platform.createPlatformPlaybackController(
       streamUri,
-      hlsUri: hlsUri,
       httpHeaders: httpHeaders,
       sourceLengthBytes: sourceLengthBytes,
       fallbackStreamUri: fallbackStreamUri,

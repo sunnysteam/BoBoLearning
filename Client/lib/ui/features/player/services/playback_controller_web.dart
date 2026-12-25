@@ -8,43 +8,24 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:web/web.dart' as web;
 
-@JS('Hls')
-extension type _Hls._(JSObject _) implements JSObject {
-  external _Hls();
-
-  external static bool isSupported();
-
-  external void loadSource(String source);
-
-  external void attachMedia(web.HTMLMediaElement media);
-
-  external void destroy();
-}
-
 /// Web 端直接使用浏览器原生 video 元素，避免等待插件的 canplay 初始化门槛。
 PlaybackController createPlatformPlaybackController(
   Uri streamUri, {
-  Uri? hlsUri,
   Map<String, String> httpHeaders = const <String, String>{},
   int? sourceLengthBytes,
   Uri? fallbackStreamUri,
   Map<String, String> fallbackHttpHeaders = const <String, String>{},
 }) {
-  return NativeWebPlaybackController(
-    streamUri,
-    hlsUri: hlsUri,
-    fallbackStreamUri: hlsUri == null ? fallbackStreamUri : null,
-  );
+  return NativeWebPlaybackController(streamUri, fallbackStreamUri: fallbackStreamUri);
 }
 
 /// 可精细控制预加载和缓冲事件的 Web 原生播放器。
 class NativeWebPlaybackController extends PlaybackController {
-  NativeWebPlaybackController(Uri streamUri, {Uri? hlsUri, Uri? fallbackStreamUri})
+  NativeWebPlaybackController(Uri streamUri, {Uri? fallbackStreamUri})
     : _sourceFallback = PlaybackSourceFallback(
         primaryUri: streamUri,
-        fallbackUri: hlsUri == null ? fallbackStreamUri : null,
+        fallbackUri: fallbackStreamUri,
       ),
-      _hlsUri = hlsUri,
       _id = _nextId++ {
     _ensureViewFactoryRegistered();
     _elements[_id] = _videoElement;
@@ -69,8 +50,6 @@ class NativeWebPlaybackController extends PlaybackController {
   }
 
   static const String _viewType = 'bobo-learning-native-video';
-  static const String _hlsScriptSrc = 'vendor/hls-1.6.16.min.js';
-  static const Duration _hlsScriptTimeout = Duration(seconds: 12);
   static const Duration _initialPlaybackFallbackTimeout = Duration(seconds: 8);
   static const Duration _stallQuietTimeout = Duration(seconds: 20);
   static const int _maxRecoveryAttempts = 2;
@@ -78,10 +57,8 @@ class NativeWebPlaybackController extends PlaybackController {
   static int _nextId = 1;
   static bool _viewFactoryRegistered = false;
   static web.HTMLDivElement? _preloadHost;
-  static Future<bool>? _hlsScriptLoadFuture;
 
   final PlaybackSourceFallback _sourceFallback;
-  final Uri? _hlsUri;
   final int _id;
   final web.HTMLVideoElement _videoElement = web.HTMLVideoElement();
   final Map<String, web.EventListener> _listeners = {};
@@ -89,7 +66,6 @@ class NativeWebPlaybackController extends PlaybackController {
 
   Future<void>? _initializeFuture;
   Completer<void>? _playingCompleter;
-  _Hls? _hls;
   bool _sourceAssigned = false;
   bool _isInitialized = false;
   bool _isPlaying = false;
@@ -229,96 +205,11 @@ class NativeWebPlaybackController extends PlaybackController {
   }
 
   Future<void> _assignSource(int generation) async {
-    final hlsUri = _hlsUri;
-    if (hlsUri != null && _supportsNativeHls()) {
-      _videoElement.src = hlsUri.toString();
-      _videoElement.load();
+    if (_disposed || generation != _sourceGeneration) {
       return;
-    }
-    if (hlsUri != null) {
-      final loaded = await _ensureHlsJsLoaded();
-      if (_disposed || generation != _sourceGeneration) {
-        return;
-      }
-      if (loaded) {
-        final hls = _Hls();
-        _hls = hls;
-        hls.loadSource(hlsUri.toString());
-        hls.attachMedia(_videoElement);
-        return;
-      }
-      if (!hasIndependentDirectFallback(_sourceFallback.activeUri, hlsUri)) {
-        throw StateError('当前浏览器暂时无法加载视频播放组件，请重新加载后再试');
-      }
     }
     _videoElement.src = _sourceFallback.activeUri.toString();
     _videoElement.load();
-  }
-
-  bool _supportsNativeHls() {
-    return _videoElement.canPlayType('application/vnd.apple.mpegurl').isNotEmpty;
-  }
-
-  static bool _supportsHlsJs() {
-    try {
-      return _Hls.isSupported();
-    } on Object {
-      return false;
-    }
-  }
-
-  static Future<bool> _ensureHlsJsLoaded() {
-    if (_supportsHlsJs()) {
-      return Future<bool>.value(true);
-    }
-    final existing = _hlsScriptLoadFuture;
-    if (existing != null) {
-      return existing;
-    }
-    final completer = Completer<bool>();
-    final script = web.HTMLScriptElement()
-      ..src = _hlsScriptSrc
-      ..async = true;
-    Timer? timeout;
-
-    void finish(bool loaded, {bool removeScript = false}) {
-      if (completer.isCompleted) {
-        return;
-      }
-      timeout?.cancel();
-      if (removeScript) {
-        script.remove();
-      }
-      if (!loaded) {
-        _hlsScriptLoadFuture = null;
-      }
-      completer.complete(loaded);
-    }
-
-    script.addEventListener(
-      'load',
-      (web.Event _) {
-        final supported = _supportsHlsJs();
-        finish(supported, removeScript: !supported);
-      }.toJS,
-    );
-    script.addEventListener(
-      'error',
-      (web.Event _) {
-        finish(false, removeScript: true);
-      }.toJS,
-    );
-    timeout = Timer(_hlsScriptTimeout, () => finish(false, removeScript: true));
-
-    final parent = web.document.head ?? web.document.body;
-    if (parent == null) {
-      finish(false);
-      return completer.future;
-    }
-    final future = completer.future;
-    _hlsScriptLoadFuture = future;
-    parent.appendChild(script);
-    return future;
   }
 
   @override
@@ -710,8 +601,6 @@ class NativeWebPlaybackController extends PlaybackController {
     _lastProgressAt = DateTime.now();
     _notify();
     try {
-      _hls?.destroy();
-      _hls = null;
       _videoElement.pause();
       _videoElement.removeAttribute('src');
       _videoElement.load();
@@ -817,8 +706,6 @@ class NativeWebPlaybackController extends PlaybackController {
       _videoElement.removeEventListener(entry.key, entry.value);
     }
     _listeners.clear();
-    _hls?.destroy();
-    _hls = null;
     _videoElement.pause();
     _videoElement.removeAttribute('src');
     _videoElement.load();

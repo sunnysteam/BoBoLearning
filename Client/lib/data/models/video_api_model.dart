@@ -5,27 +5,39 @@ class VideoApiModel {
     required this.title,
     required this.coverUrl,
     required this.streamUrl,
-    this.hlsUrl,
+    this.source = 'quark',
     this.folderPath = '',
+    this.edgeStreamUrl,
+    this.androidDirectLeaseUrl,
+    this.favoriteCount = 0,
+    this.commentCount = 0,
   });
 
   factory VideoApiModel.fromJson(Map<String, Object?> json) {
     return VideoApiModel(
       id: _requiredString(json, 'id'),
+      source: _optionalString(json, 'source') ?? 'quark',
       title: _requiredString(json, 'title'),
       folderPath: _optionalFolderPath(json),
       coverUrl: _requiredString(json, 'coverUrl'),
       streamUrl: _requiredString(json, 'streamUrl'),
-      hlsUrl: _optionalString(json, 'hlsUrl'),
+      edgeStreamUrl: _optionalString(json, 'edgeStreamUrl'),
+      androidDirectLeaseUrl: _optionalString(json, 'androidDirectLeaseUrl'),
+      favoriteCount: _optionalNonNegativeInt(json, 'favoriteCount'),
+      commentCount: _optionalNonNegativeInt(json, 'commentCount'),
     );
   }
 
   final String id;
+  final String source;
   final String title;
   final String folderPath;
   final String coverUrl;
   final String streamUrl;
-  final String? hlsUrl;
+  final String? edgeStreamUrl;
+  final String? androidDirectLeaseUrl;
+  final int favoriteCount;
+  final int commentCount;
 
   static String _requiredString(Map<String, Object?> json, String key) {
     final value = json[key];
@@ -56,5 +68,16 @@ class VideoApiModel {
     }
     final normalized = value.trim();
     return normalized.isEmpty ? null : normalized;
+  }
+
+  static int _optionalNonNegativeInt(Map<String, Object?> json, String key) {
+    final value = json[key];
+    if (value == null) {
+      return 0;
+    }
+    if (value is! int || value < 0) {
+      throw FormatException('视频数据字段类型无效：$key');
+    }
+    return value;
   }
 }

@@ -1,20 +1,14 @@
 mod api;
-mod asset_layout;
 mod auth;
 mod cloud;
 mod comments;
 mod config;
-mod cover;
-mod discovery;
 mod edge;
 mod favorites;
-mod hls;
-mod hls_migration;
-mod monitor;
 mod quark;
 mod update;
 
-use std::{process::ExitCode, sync::Arc};
+use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use api::{AppState, build_router};
@@ -22,11 +16,7 @@ use auth::AuthService;
 use axum::http::HeaderValue;
 use cloud::CloudSource;
 use config::AppConfig;
-use cover::{CoverResolver, FfmpegCoverGenerator};
-use discovery::{CatalogStore, MediaScanner};
-use hls::HlsManager;
-use tokio::sync::{Mutex, watch};
-use tracing::{error, info, warn};
+use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -42,14 +32,8 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<()> {
-    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
-    if let Some(arguments) = hls_migration::parse_arguments(arguments.iter().cloned())? {
-        return hls_migration::run(arguments);
-    }
-    if !arguments.is_empty() {
-        bail!(
-            "不支持的启动参数，仅支持 --migrate-hls-folders <资产库路径> [--apply --service-stopped]"
-        );
+    if std::env::args_os().nth(1).is_some() {
+        bail!("不支持启动参数");
     }
 
     let config = AppConfig::from_env()?;
@@ -68,76 +52,18 @@ async fn run() -> Result<()> {
                 .with_context(|| format!("BOBO_CORS_ORIGINS 包含无效来源：{origin}"))
         })
         .collect::<Result<Vec<_>>>()?;
-    let _asset_library_lock = asset_layout::lock_asset_library(&config.hls_cache_dir)?;
     let cloud = CloudSource::from_env().await?;
     if let Some(source) = &cloud {
         info!(
-            "{}内容已启用：根目录={}",
+            "{}内容已启用：root_path={}，early_learning_path={}",
             source.provider_name(),
-            source.root_path()
+            source.root_path(),
+            source.early_learning_path()
         );
     } else {
-        info!("云端网盘内容未启用");
+        info!("夸克网盘未启用");
     }
-    let cover_generator = Arc::new(FfmpegCoverGenerator::new(
-        config.ffmpeg_bin.clone(),
-        config.cover_capture_seconds,
-    ));
-    let cover_resolver = CoverResolver::new(
-        config.cover_cache_dir.clone(),
-        config.default_cover_path.clone(),
-        cover_generator,
-    );
-    let scanner = MediaScanner::new(
-        config.media_dir.clone(),
-        config.hls_cache_dir.clone(),
-        cover_resolver,
-    );
-    let initial_report = scanner.scan()?;
-    for message in &initial_report.warnings {
-        warn!("{message}");
-    }
-    for message in scanner.cleanup_unused_covers(&initial_report.active_generated_covers) {
-        warn!("{message}");
-    }
-    info!(
-        "初始媒体扫描完成：可用视频={}",
-        initial_report.catalog.len()
-    );
-
-    let store = CatalogStore::new(initial_report.catalog);
-    let scan_guard = Arc::new(Mutex::new(()));
-    let (stop_tx, stop_rx) = watch::channel(false);
-    let (hls_manager, hls_worker) = HlsManager::start(
-        config.hls_cache_dir.clone(),
-        config.ffmpeg_bin.clone(),
-        config.hls_prewarm_limit,
-        stop_rx.clone(),
-    )?;
-    let initial_hls_manager = hls_manager.clone();
-    let initial_catalog = store.snapshot().await;
-    hls_manager
-        .restore_published_entries(initial_catalog.entries())
-        .await;
-    let initial_hls_enqueue = tokio::spawn(async move {
-        initial_hls_manager
-            .enqueue_entries(initial_catalog.entries())
-            .await;
-    });
-    let mut monitor_handles = monitor::start_media_monitors(
-        scanner,
-        store.clone(),
-        hls_manager.clone(),
-        config.scan_debounce,
-        config.scan_interval,
-        scan_guard,
-        stop_rx,
-    );
-    monitor_handles.push(initial_hls_enqueue);
-
     let app = build_router(AppState {
-        catalog: store,
-        hls: hls_manager,
         update_dir: config.update_dir.clone(),
         cloud,
         auth,
@@ -147,35 +73,19 @@ async fn run() -> Result<()> {
         .await
         .with_context(|| format!("无法监听地址 {}", config.bind_addr))?;
     info!(
-        "菠萝乐园服务已启动：http://{}，用户数据库={}，媒体目录={}，自动封面缓存={}，HLS 缓存={}，HLS 预热数量={}，升级包目录={}",
+        "菠萝乐园服务已启动：http://{}，用户数据库={}，升级包目录={}",
         config.bind_addr,
         config.database_path.display(),
-        config.media_dir.display(),
-        config.cover_cache_dir.display(),
-        config.hls_cache_dir.display(),
-        config.hls_prewarm_limit,
         config.update_dir.display()
     );
 
-    let shutdown_tx = stop_tx.clone();
-    let server_result = axum::serve(listener, app)
+    axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             info!("收到停止信号，正在安全关闭服务");
-            let _ = shutdown_tx.send(true);
         })
-        .await;
-
-    let _ = stop_tx.send(true);
-    for handle in monitor_handles {
-        if let Err(error) = handle.await {
-            warn!("后台任务退出异常：{error}");
-        }
-    }
-    if let Err(error) = hls_worker.await {
-        warn!("HLS 后台任务退出异常：{error}");
-    }
-    server_result.context("HTTP 服务异常退出")?;
+        .await
+        .context("HTTP 服务异常退出")?;
     info!("菠萝乐园服务已停止");
     Ok(())
 }

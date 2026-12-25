@@ -73,7 +73,7 @@ abstract class PlaybackController extends ChangeNotifier {
 }
 
 abstract interface class PlaybackControllerFactory {
-  PlaybackController create(Uri streamUri, {Uri? hlsUri});
+  PlaybackController create(Uri streamUri);
 }
 
 /// 支持请求头与备用地址的播放控制器工厂；基础工厂仍可保持原有实现。
@@ -81,7 +81,6 @@ abstract interface class ConfigurablePlaybackControllerFactory
     implements PlaybackControllerFactory {
   PlaybackController createWithOptions(
     Uri streamUri, {
-    Uri? hlsUri,
     Map<String, String> httpHeaders = const <String, String>{},
     int? sourceLengthBytes,
     Uri? fallbackStreamUri,

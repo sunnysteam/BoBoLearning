@@ -221,7 +221,7 @@ void main() {
     await tester.pump();
 
     expect(find.text('故事正在赶来的路上'), findsOneWidget);
-    expect(find.textContaining('同名封面'), findsOneWidget);
+    expect(find.textContaining('菠萝早教'), findsWidgets);
   });
 }
 
@@ -281,7 +281,7 @@ class _UnusedPlaybackControllerFactory implements PlaybackControllerFactory {
   const _UnusedPlaybackControllerFactory();
 
   @override
-  PlaybackController create(Uri streamUri, {Uri? hlsUri}) {
+  PlaybackController create(Uri streamUri) {
     throw StateError('本测试不应创建播放器');
   }
 }
@@ -290,7 +290,7 @@ class _RecordingPlaybackControllerFactory implements PlaybackControllerFactory {
   final List<Uri> createdUris = [];
 
   @override
-  PlaybackController create(Uri streamUri, {Uri? hlsUri}) {
+  PlaybackController create(Uri streamUri) {
     createdUris.add(streamUri);
     return _ReadyPlaybackController();
   }

@@ -125,7 +125,7 @@ class FavoriteTestRepository implements VideoRepository, CloudMediaRepository {
 class FavoriteTestPlaybackFactory implements PlaybackControllerFactory {
   final controllers = <FavoriteTestPlayback>[];
   @override
-  PlaybackController create(Uri streamUri, {Uri? hlsUri}) {
+  PlaybackController create(Uri streamUri) {
     final controller = FavoriteTestPlayback();
     controllers.add(controller);
     return controller;

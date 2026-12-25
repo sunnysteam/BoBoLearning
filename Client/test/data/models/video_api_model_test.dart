@@ -6,22 +6,30 @@ void main() {
     test('可以解析完整的视频条目', () {
       final model = VideoApiModel.fromJson(const {
         'id': 'video-1',
+        'source': 'quark',
         'title': '认识小动物',
         'folderPath': '动物世界/幼儿班',
-        'coverUrl': '/api/v1/videos/video-1/cover',
-        'streamUrl': '/api/v1/videos/video-1/stream',
-        'hlsUrl': '/api/v1/videos/video-1/hls/v1/index.m3u8',
+        'coverUrl': '/api/v1/cloud/media/video-1/thumbnail',
+        'streamUrl': '/api/v1/cloud/media/video-1/content',
+        'edgeStreamUrl': '/api/v1/cloud/media/video-1/direct',
+        'androidDirectLeaseUrl': '/api/v1/cloud/media/video-1/android-direct-lease',
+        'favoriteCount': 4,
+        'commentCount': 2,
       });
 
       expect(model.id, 'video-1');
+      expect(model.source, 'quark');
       expect(model.title, '认识小动物');
       expect(model.folderPath, '动物世界/幼儿班');
-      expect(model.coverUrl, '/api/v1/videos/video-1/cover');
-      expect(model.streamUrl, '/api/v1/videos/video-1/stream');
-      expect(model.hlsUrl, '/api/v1/videos/video-1/hls/v1/index.m3u8');
+      expect(model.coverUrl, '/api/v1/cloud/media/video-1/thumbnail');
+      expect(model.streamUrl, '/api/v1/cloud/media/video-1/content');
+      expect(model.edgeStreamUrl, '/api/v1/cloud/media/video-1/direct');
+      expect(model.androidDirectLeaseUrl, '/api/v1/cloud/media/video-1/android-direct-lease');
+      expect(model.favoriteCount, 4);
+      expect(model.commentCount, 2);
     });
 
-    test('兼容旧服务缺少文件夹字段', () {
+    test('兼容旧服务缺少可选字段', () {
       final model = VideoApiModel.fromJson(const {
         'id': 'video-1',
         'title': '认识小动物',
@@ -29,8 +37,12 @@ void main() {
         'streamUrl': '/stream',
       });
 
+      expect(model.source, 'quark');
       expect(model.folderPath, isEmpty);
-      expect(model.hlsUrl, isNull);
+      expect(model.edgeStreamUrl, isNull);
+      expect(model.androidDirectLeaseUrl, isNull);
+      expect(model.favoriteCount, 0);
+      expect(model.commentCount, 0);
     });
 
     test('字段缺失时给出明确错误', () {

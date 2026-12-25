@@ -14,17 +14,16 @@ const MethodChannel _playbackCompatibilityChannel = MethodChannel(
 /// 在 Android、iOS 和桌面端使用官方 video_player 插件。
 PlaybackController createPlatformPlaybackController(
   Uri streamUri, {
-  Uri? hlsUri,
   Map<String, String> httpHeaders = const <String, String>{},
   int? sourceLengthBytes,
   Uri? fallbackStreamUri,
   Map<String, String> fallbackHttpHeaders = const <String, String>{},
 }) {
   return VideoPlayerPlaybackController(
-    hlsUri ?? streamUri,
+    streamUri,
     httpHeaders: httpHeaders,
-    sourceLengthBytes: hlsUri == null ? sourceLengthBytes : null,
-    fallbackStreamUri: hlsUri == null ? fallbackStreamUri : null,
+    sourceLengthBytes: sourceLengthBytes,
+    fallbackStreamUri: fallbackStreamUri,
     fallbackHttpHeaders: fallbackHttpHeaders,
   );
 }

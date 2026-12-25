@@ -23,7 +23,7 @@ void main() {
   testWidgets('三类收藏独立展示，取消同步数量，失败可重试', (tester) async {
     final h = FavoritesHarness();
     h.records.addAll([
-      FavoritesHarness.record('early_learning', 'local', '1'),
+      FavoritesHarness.record('early_learning', 'quark', '1'),
       FavoritesHarness.record('cloud_video', 'quark', '2'),
       FavoritesHarness.record('cloud_photo', 'quark', '3'),
     ]);
@@ -52,11 +52,11 @@ void main() {
 
   testWidgets('收藏内容下架时提示且仍可取消', (tester) async {
     final h = FavoritesHarness();
-    h.records.add(FavoritesHarness.record('early_learning', 'local', '1'));
+    h.records.add(FavoritesHarness.record('early_learning', 'quark', '1'));
     h.repository.missing = true;
     await tester.pumpWidget(h.wrap(const FavoritesPage()));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('收藏内容-local-1')));
+    await tester.tap(find.byKey(const Key('收藏内容-quark-1')));
     await tester.pumpAndSettle();
     expect(find.text('内容不可用'), findsOneWidget);
     expect(find.byTooltip('取消收藏'), findsOneWidget);
@@ -84,7 +84,7 @@ void main() {
           PlayerPage(
             viewModel: player,
             favoriteCategory: cloud ? FavoriteCategory.cloudVideo : FavoriteCategory.earlyLearning,
-            favoriteSource: cloud ? 'quark' : 'local',
+            favoriteSource: 'quark',
           ),
         ),
       );
@@ -173,7 +173,7 @@ void main() {
       addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
       final h = FavoritesHarness();
       h.records.addAll(
-        List.generate(20, (i) => FavoritesHarness.record('early_learning', 'local', '$i')),
+        List.generate(20, (i) => FavoritesHarness.record('early_learning', 'quark', '$i')),
       );
       await tester.pumpWidget(h.wrap(const FavoritesPage()));
       await tester.pumpAndSettle();

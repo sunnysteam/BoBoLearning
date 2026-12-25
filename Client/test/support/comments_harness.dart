@@ -14,7 +14,7 @@ import 'favorites_harness.dart';
 
 const commentRef = FavoriteRef(
   category: FavoriteCategory.earlyLearning,
-  source: 'local',
+  source: 'quark',
   mediaId: '1',
 );
 

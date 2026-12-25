@@ -78,15 +78,46 @@ class _FavoritesPageState extends State<FavoritesPage> {
       if (category == FavoriteCategory.earlyLearning) {
         final catalog = await scope.videoRepository.fetchVideos();
         if (isStale()) return;
-        final byId = {for (final video in catalog) video.id: video};
-        final items = refs.map((ref) => byId[ref.mediaId]).nonNulls.toList(growable: false);
-        final index = items.indexWhere((item) => item.id == selected.ref.mediaId);
+        final byKey = {for (final video in catalog) (video.source, video.id): video};
+        final items = refs
+            .map((ref) => byKey[(ref.source, ref.mediaId)])
+            .nonNulls
+            .toList(growable: false);
+        final index = items.indexWhere(
+          (item) => item.id == selected.ref.mediaId && item.source == selected.ref.source,
+        );
         if (index < 0) throw const _MissingFavorite();
+        if (items.isNotEmpty) {
+          final comments = CommentsScope.maybeOf(context);
+          if (comments != null) {
+            final start = (index - 2).clamp(0, items.length - 1);
+            final end = (index + 2).clamp(0, items.length - 1);
+            for (var itemIndex = start; itemIndex <= end; itemIndex += 1) {
+              final video = items[itemIndex];
+              if (video.commentCount > 0) {
+                comments
+                    .thread(
+                      FavoriteRef(
+                        category: FavoriteCategory.earlyLearning,
+                        source: video.source,
+                        mediaId: video.id,
+                      ),
+                    )
+                    .seedCount(video.commentCount);
+              }
+            }
+          }
+        }
         page = PlayerPage(
+          favoriteCategory: FavoriteCategory.earlyLearning,
+          favoriteSource: selected.ref.source,
           viewModel: PlayerViewModel(
-            items: items,
+            items: items.map(createEarlyLearningVideoItem).toList(growable: false),
             initialIndex: index,
             controllerFactory: scope.playbackFactory,
+            itemResolver: (itemIndex, _) =>
+                resolveEarlyLearningVideoItem(items[itemIndex], scope.videoRepository),
+            initializationTimeout: const Duration(seconds: 45),
           ),
         );
       } else {
