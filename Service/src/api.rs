@@ -660,7 +660,7 @@ async fn list_cloud_media(
     let supports_direct = cloud.supports_safe_direct();
     let supports_edge = cloud.supports_edge_direct();
     let supports_android_direct = cloud.supports_android_direct();
-    let (nonce, snapshot) = match cloud.catalog_snapshot().await {
+    let (nonce, snapshot) = match cloud.catalog_snapshot_swr().await {
         Ok(value) => value,
         Err(error) => return cloud_error_response(error),
     };
@@ -829,6 +829,7 @@ async fn serve_cloud_direct(State(state): State<AppState>, Path(id): Path<String
                 CACHE_CONTROL,
                 HeaderValue::from_static("private, max-age=60"),
             );
+            cloud.prewarm_edge_lease(id.clone());
             response
         }
         Ok(None) => {

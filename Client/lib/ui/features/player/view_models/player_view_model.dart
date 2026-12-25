@@ -233,10 +233,23 @@ class PlayerViewModel extends ChangeNotifier {
       if (autoPlay) {
         await _playWithFallback(controller, isAutomatic: true);
       }
+      if (_disposed ||
+          _releasedForExit ||
+          version != _activationVersion ||
+          index != _currentIndex) {
+        return;
+      }
       _notify();
       if (!controller.usesExclusiveVideoView) {
-        unawaited(_preload(index - 1));
-        unawaited(_preload(index + 1));
+        unawaited(_preload(index - 1, activationVersion: version));
+        final shouldWarmMetadata = controller.snapshot.isPlaying && !_overlaySuspended;
+        unawaited(
+          _preload(
+            index + 1,
+            warmMetadata: shouldWarmMetadata,
+            activationVersion: version,
+          ),
+        );
       }
     } on Object {
       if (!_disposed && version == _activationVersion) {
@@ -254,13 +267,18 @@ class PlayerViewModel extends ChangeNotifier {
     int index, {
     bool retryFailedPreload = false,
     int? expectedActivationVersion,
+    bool warmMetadata = false,
+    int? preloadActivationVersion,
   }) async {
     final lifecycleGeneration = _lifecycleGeneration;
     final resolveVersion = _itemResolveVersions[index] ?? 0;
     final item = await _resolveItem(index);
     final isStaleActivation =
         expectedActivationVersion != null && expectedActivationVersion != _activationVersion;
-    final isStalePreload = expectedActivationVersion == null && !_isAdjacent(index);
+    final isStalePreload =
+        expectedActivationVersion == null &&
+        (!_isAdjacent(index) ||
+            (preloadActivationVersion != null && preloadActivationVersion != _activationVersion));
     if (_disposed ||
         _releasedForExit ||
         lifecycleGeneration != _lifecycleGeneration ||
@@ -272,6 +290,16 @@ class PlayerViewModel extends ChangeNotifier {
     if (itemResolver != null) {
       _resolvedItems[index] = item;
     }
+    bool canWarmMetadataFor(PlaybackController candidate) =>
+        warmMetadata &&
+        !_disposed &&
+        !_releasedForExit &&
+        !_overlaySuspended &&
+        !candidate.usesExclusiveVideoView &&
+        (preloadActivationVersion == null || preloadActivationVersion == _activationVersion) &&
+        index == _currentIndex + 1 &&
+        (currentController?.snapshot.isPlaying ?? false);
+
     final controller = _controllers.putIfAbsent(index, () {
       final created = switch (_controllerFactory) {
         ConfigurablePlaybackControllerFactory configurable => configurable.createWithOptions(
@@ -284,10 +312,21 @@ class PlayerViewModel extends ChangeNotifier {
         _ => _controllerFactory.create(item.streamUri),
       };
       created.setPoster(item.coverUri);
+      if (canWarmMetadataFor(created)) {
+        created.prepareMetadata();
+      }
       _notify();
       return created;
     });
     if (controller.snapshot.isInitialized) {
+      if (retryFailedPreload && controller.snapshot.errorMessage != null) {
+        // 后台元数据预热期间异步出错的实例不能复用，切入当前页时丢弃并重新初始化一次。
+        _disposeController(index);
+        return _ensureInitialized(index, expectedActivationVersion: expectedActivationVersion);
+      }
+      if (controller.snapshot.errorMessage == null && canWarmMetadataFor(controller)) {
+        controller.prepareMetadata();
+      }
       return controller;
     }
 
@@ -431,19 +470,34 @@ class PlayerViewModel extends ChangeNotifier {
     }
   }
 
-  Future<void> _preload(int index) async {
-    if (_disposed || index < 0 || index >= items.length) {
+  Future<void> _preload(
+    int index, {
+    bool warmMetadata = false,
+    int? activationVersion,
+  }) async {
+    if (_disposed ||
+        _releasedForExit ||
+        index < 0 ||
+        index >= items.length ||
+        (activationVersion != null && activationVersion != _activationVersion)) {
       return;
     }
     try {
-      final controller = await _ensureInitialized(index);
+      final controller = await _ensureInitialized(
+        index,
+        warmMetadata: warmMetadata,
+        preloadActivationVersion: activationVersion,
+      );
       if (!_disposed && index != _currentIndex && controller.usesExclusiveVideoView) {
         // 相邻预加载若运行时回退成了独占 PlatformView，立刻释放避免后台驻留原生 SurfaceView。
         _disposeController(index);
       }
     } on Object {
       // 相邻视频预加载失败不影响当前视频，切换后仍可主动重试。
-      if (index != _currentIndex) {
+      // 仅在仍属于同一激活版本时清理，避免过期任务误删新激活版本共享的控制器或解析态。
+      final isCurrentActivation =
+          activationVersion == null || activationVersion == _activationVersion;
+      if (isCurrentActivation && index != _currentIndex) {
         _disposeController(index);
       }
     } finally {

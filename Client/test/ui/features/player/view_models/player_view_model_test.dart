@@ -57,8 +57,108 @@ void main() {
       expect(factory.controllers[0].posterUri, Uri.parse('https://example.com/1.jpg'));
       expect(factory.controllers[0].playCount, 1);
       expect(factory.controllers[1].initializeCount, 1);
+      expect(factory.controllers[1].prepareMetadataCount, 1);
       expect(factory.controllers, hasLength(2));
       viewModel.dispose();
+    });
+
+    test('仅在当前页真实起播后才预热下一条元数据，不预热上一条、独占视图或起播失败页', () async {
+      // 1. 中间页起播成功：只对 index + 1 调用 prepareMetadata，不对 index - 1 调用。
+      final factory = _FakePlaybackControllerFactory();
+      final viewModel = PlayerViewModel(
+        items: [_video('0'), _video('1'), _video('2')],
+        initialIndex: 1,
+        controllerFactory: factory,
+      );
+      await viewModel.initialize();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(viewModel.controllerAt(0)?.snapshot.isInitialized, isTrue);
+      expect((viewModel.controllerAt(0) as _FakePlaybackController).prepareMetadataCount, 0);
+      expect((viewModel.controllerAt(2) as _FakePlaybackController).prepareMetadataCount, 1);
+      viewModel.dispose();
+
+      // 2. 自动播放被拦截未起播时，不对下一条触发元数据预热。
+      final blockedFactory = _FakePlaybackControllerFactory(playShouldFail: true);
+      final blockedModel = PlayerViewModel(
+        items: [_video('0'), _video('1')],
+        initialIndex: 0,
+        controllerFactory: blockedFactory,
+      );
+      await blockedModel.initialize();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(blockedModel.requiresUserPlay, isTrue);
+      final nextBlocked = blockedModel.controllerAt(1) as _FakePlaybackController?;
+      expect(nextBlocked?.prepareMetadataCount ?? 0, 0);
+      blockedModel.dispose();
+    });
+
+    test('后台元数据预热期间异步出错的控制器在切入时自动丢弃并重新初始化', () async {
+      var created = 0;
+      final controllers = <_FakePlaybackController>[];
+      final cleanModel = PlayerViewModel(
+        items: [_video('0'), _video('1')],
+        initialIndex: 0,
+        controllerFactory: _DynamicPlaybackFactory(() {
+          created += 1;
+          final controller = _FakePlaybackController(
+            playShouldFail: false,
+            playGate: null,
+            initializeGate: null,
+          );
+          controllers.add(controller);
+          return controller;
+        }),
+      );
+      await cleanModel.initialize();
+      await Future<void>.delayed(Duration.zero);
+      expect(created, 2);
+      expect(controllers[1].prepareMetadataCount, 1);
+
+      // 模拟后台预热期间发生异步媒体错误。
+      controllers[1].simulateAsyncError('预热连接中断');
+      await cleanModel.changePage(1);
+
+      expect(created, 3);
+      expect(controllers[1].wasDisposed, isTrue);
+      expect(cleanModel.currentController, same(controllers[2]));
+      expect(cleanModel.currentSnapshot.isPlaying, isTrue);
+      expect(cleanModel.currentErrorMessage, isNull);
+      cleanModel.dispose();
+    });
+
+    test('快速切页导致旧激活过期后，不再对旧页下一条触发元数据预热', () async {
+      final firstPlayGate = Completer<void>();
+      final controllers = <_FakePlaybackController>[];
+      final model = PlayerViewModel(
+        items: [_video('0'), _video('1'), _video('2'), _video('3')],
+        initialIndex: 0,
+        controllerFactory: _DynamicPlaybackFactory(() {
+          final isFirst = controllers.isEmpty;
+          final controller = _FakePlaybackController(
+            playShouldFail: false,
+            playGate: isFirst ? firstPlayGate : null,
+            initializeGate: null,
+          );
+          controllers.add(controller);
+          return controller;
+        }),
+      );
+
+      final firstInit = model.initialize();
+      await Future<void>.delayed(Duration.zero);
+      await model.changePage(2);
+      firstPlayGate.complete();
+      await firstInit;
+      await Future<void>.delayed(Duration.zero);
+
+      expect(model.currentIndex, 2);
+      // 第 1 条只是第 2 条的上一页（index - 1），绝不应触发 prepareMetadata。
+      expect((model.controllerAt(1) as _FakePlaybackController?)?.prepareMetadataCount ?? 0, 0);
+      // 第 3 条是当前第 2 条的下一页（index + 1），应触发一次 prepareMetadata。
+      expect((model.controllerAt(3) as _FakePlaybackController?)?.prepareMetadataCount, 1);
+      model.dispose();
     });
 
     test('切换页面会暂停旧视频并播放新视频', () async {
@@ -605,6 +705,7 @@ class _FakePlaybackController extends PlaybackController {
   @override
   final bool usesExclusiveVideoView;
   int initializeCount = 0;
+  int prepareMetadataCount = 0;
   int playCount = 0;
   int pauseCount = 0;
   Duration? lastSeek;
@@ -632,6 +733,25 @@ class _FakePlaybackController extends PlaybackController {
   @override
   void setPoster(Uri posterUri) {
     this.posterUri = posterUri;
+  }
+
+  @override
+  void prepareMetadata() {
+    prepareMetadataCount++;
+  }
+
+  void simulateAsyncError(String message) {
+    _snapshot = PlaybackSnapshot(
+      isInitialized: _snapshot.isInitialized,
+      isPlaying: false,
+      isBuffering: false,
+      isCompleted: false,
+      position: _snapshot.position,
+      duration: _snapshot.duration,
+      size: _snapshot.size,
+      errorMessage: message,
+    );
+    notifyListeners();
   }
 
   @override

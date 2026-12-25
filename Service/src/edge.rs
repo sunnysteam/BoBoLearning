@@ -222,14 +222,14 @@ fn unix_timestamp() -> Result<u64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use axum::http::HeaderValue;
 
     use super::*;
 
     const SECRET: &str = "0123456789abcdef0123456789abcdef";
 
-    fn relay() -> EdgeRelay {
+    pub(crate) fn relay() -> EdgeRelay {
         EdgeRelay::new(
             "https://edge.example.test/media".to_owned(),
             SECRET.to_owned(),

@@ -79,7 +79,7 @@ docker compose down
 
 相册大图沿用打开时的文件顺序：手机左滑下一张、右滑上一张，桌面宽度达到 1024px 时显示左右按钮，也支持左右方向键；照片上下滑不切换，视频仍保留上下滑。双击或双指可放大照片，放大后拖动查看细节、还原后恢复左右翻页。详情页先显示缩略图，再渐入清晰原图；等待超过 8 秒提示慢网络，超过 30 秒显示失败并允许重试。当前原图就绪后只预取下一张，不批量下载整本相册。
 
-夸克网盘通过 `/api/v1/cloud/*` 接口提供内容。图片与缩略图由 Service 流式代理；Android 视频领取短效最小租约后通过本机回环代理按 4 MiB 固定 Range 直连夸克，Web 视频则优先经 Cloudflare Worker 边缘中转并保留 Service 回退。Worker 会把浏览器开放式、有限或后缀单段 Range 同时限制在服务端探测的有效视频长度与最大 4 MiB 内，完整校验单片后再响应，临时断流对同一 Range 自动重试；媒体字节不经过 134。Service 回退链路仍支持 4 MiB、3 路并发分片预取。对部分华为手机录制的 MP4，Service 会识别 `mdat` 之后追加的 `debugVideoInfo` 私有数据，Android 本机代理、Web Worker 与 Service 回退链路都只在播放响应中隐藏该尾部并重写长度，原网盘文件不会被修改或截断。
+夸克网盘通过 `/api/v1/cloud/*` 接口提供内容。图片与缩略图由 Service 流式代理；Android 视频领取短效最小租约后通过本机回环代理按 4 MiB 固定 Range 直连夸克，Web 视频则优先经 Cloudflare Worker 边缘中转并保留 Service 回退。Worker 会把浏览器开放式、有限或后缀单段 Range 同时限制在服务端探测的有效视频长度与单片上限内（默认首片 2 MiB、常规 8 MiB），响应头校验通过后流式透传正文并在单实例内存短期缓存已验签租约，媒体字节不经过 134。Service 回退链路仍支持 4 MiB、3 路并发分片预取。对部分华为手机录制的 MP4，Service 会识别 `mdat` 之后追加的 `debugVideoInfo` 私有数据，Android 本机代理、Web Worker 与 Service 回退链路都只在播放响应中隐藏该尾部并重写长度，原网盘文件不会被修改或截断。
 
 1. 登录夸克网盘网页版，打开浏览器开发者工具，在 Network 中选择任意已登录的网盘请求，复制 Request Headers 里的完整 `Cookie` 值。
 2. 创建 `Service/quark-auth/cookie.txt`，把完整 Cookie 粘贴为单独一行；不要粘贴到 `.env`、源码或聊天记录。Linux 部署需确保授权目录和文件可由容器用户 `10001:10001` 写入。

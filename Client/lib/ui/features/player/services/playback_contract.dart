@@ -55,6 +55,9 @@ abstract class PlaybackController extends ChangeNotifier {
   /// 设置播放器未输出首帧时显示的封面。
   void setPoster(Uri posterUri) {}
 
+  /// 预热下一个视频的元数据（如 Web 端按需开启 `preload = 'metadata'`）。
+  void prepareMetadata() {}
+
   Future<void> initialize();
 
   Future<void> play();

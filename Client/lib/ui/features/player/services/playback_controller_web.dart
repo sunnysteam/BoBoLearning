@@ -33,8 +33,8 @@ class NativeWebPlaybackController extends PlaybackController {
       ..autoplay = false
       ..controls = false
       ..playsInline = true
-      // 上下相邻页只创建播放器，不提前下载大段视频；当前页调用 play 后浏览器
-      // 会立即提升媒体请求优先级，避免三个 4 MiB 分片流同时争抢带宽。
+      // 默认仅创建播放器不提前拉取大段视频；当前页起播后按需对下一页开启 metadata
+      // 预热，当前页调用 play 后提升为 auto，避免多条大视频流同时争抢带宽。
       ..preload = 'none'
       ..disablePictureInPicture = true;
     _videoElement.setAttribute('controlsList', 'nodownload noremoteplayback noplaybackrate');
@@ -50,7 +50,7 @@ class NativeWebPlaybackController extends PlaybackController {
   }
 
   static const String _viewType = 'bobo-learning-native-video';
-  static const Duration _initialPlaybackFallbackTimeout = Duration(seconds: 8);
+  static const Duration _initialPlaybackFallbackTimeout = Duration(milliseconds: 4500);
   static const Duration _stallQuietTimeout = Duration(seconds: 20);
   static const int _maxRecoveryAttempts = 2;
   static final Map<int, web.HTMLVideoElement> _elements = {};
@@ -72,6 +72,7 @@ class NativeWebPlaybackController extends PlaybackController {
   bool _isBuffering = false;
   bool _isCompleted = false;
   bool _playRequested = false;
+  bool _hasStartedInitialPlayback = false;
   bool _disposed = false;
   bool _recovering = false;
   String? _errorMessage;
@@ -158,6 +159,22 @@ class NativeWebPlaybackController extends PlaybackController {
   }
 
   @override
+  void prepareMetadata() {
+    if (_disposed || _playRequested) {
+      return;
+    }
+    if (_videoElement.preload == 'none') {
+      _videoElement.preload = 'metadata';
+    }
+    if (!_sourceAssigned) {
+      _sourceAssigned = true;
+      _errorMessage = null;
+      _videoElement.src = _sourceFallback.activeUri.toString();
+      _videoElement.load();
+    }
+  }
+
+  @override
   Future<void> initialize() {
     if (_disposed) {
       return Future<void>.error(StateError('播放器已释放，无法继续初始化'));
@@ -229,6 +246,9 @@ class NativeWebPlaybackController extends PlaybackController {
     _playRequested = true;
     _isCompleted = false;
     _errorMessage = null;
+    if (_videoElement.preload != 'auto') {
+      _videoElement.preload = 'auto';
+    }
     _setBuffering(true);
     final playingCompleter = Completer<void>();
     _playingCompleter = playingCompleter;
@@ -265,6 +285,9 @@ class NativeWebPlaybackController extends PlaybackController {
     _initialPlaybackTimer?.cancel();
     _stallTimer?.cancel();
     _videoElement.pause();
+    if (_videoElement.preload == 'auto') {
+      _videoElement.preload = 'metadata';
+    }
     _isPlaying = false;
     _isBuffering = false;
     _notify();
@@ -321,6 +344,7 @@ class NativeWebPlaybackController extends PlaybackController {
     });
     _listen('playing', (_) {
       _isPlaying = true;
+      _hasStartedInitialPlayback = true;
       _recoveryAttempts = 0;
       _recordLoadingProgress(force: true);
       _initialPlaybackTimer?.cancel();
@@ -551,12 +575,15 @@ class NativeWebPlaybackController extends PlaybackController {
     });
   }
 
-  /// 边缘分片对尾部索引 MP4 可能持续顺序扫描，网络虽一直有字节抵达，播放器却
-  /// 始终无法进入 playing。首播八秒仍未开始时直接切换同源代理，避免下载数百 MB
-  /// 后才暴露为“无限加载”。
+  /// 边缘分片对尾部索引 MP4 或慢回源冷启动可能迟迟无法起播。仅针对首次起播
+  /// 计时 4.5 秒，未进入可播放状态时直接切换同源代理，避免长时间转圈；已经起播
+  /// 后的暂停/拖动恢复不再误触该回退。
   void _armInitialPlaybackFallback() {
     _initialPlaybackTimer?.cancel();
-    if (_disposed || !_playRequested || !_sourceFallback.canActivateFallback) {
+    if (_disposed ||
+        !_playRequested ||
+        _hasStartedInitialPlayback ||
+        !_sourceFallback.canActivateFallback) {
       return;
     }
     _initialPlaybackTimer = Timer(_initialPlaybackFallbackTimeout, () {

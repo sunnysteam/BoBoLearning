@@ -126,6 +126,12 @@ impl CloudSource {
         matches!(self, Self::Quark(cloud) if cloud.supports_edge_direct())
     }
 
+    pub fn prewarm_edge_lease(&self, id: String) {
+        match self {
+            Self::Quark(cloud) => cloud.prewarm_edge_lease(id),
+        }
+    }
+
     pub fn supports_android_direct(&self) -> bool {
         matches!(self, Self::Quark(_))
     }
@@ -137,6 +143,18 @@ impl CloudSource {
             Self::Quark(cloud) => cloud
                 .catalog_snapshot()
                 .await
+                .map_err(CloudSourceError::Quark),
+        }
+    }
+
+    pub(crate) async fn catalog_snapshot_swr(
+        &self,
+    ) -> Result<(&str, Arc<CatalogSnapshot>), CloudSourceError> {
+        match self {
+            Self::Quark(cloud) => cloud
+                .catalog_snapshot_swr()
+                .await
+                .map(|snapshot| (cloud.etag_boot_nonce(), snapshot))
                 .map_err(CloudSourceError::Quark),
         }
     }

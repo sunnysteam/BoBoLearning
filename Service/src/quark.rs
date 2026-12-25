@@ -42,7 +42,7 @@ const DEFAULT_CATALOG_CACHE_SECS: u64 = 60;
 const MISSING_ID_TTL: Duration = Duration::from_secs(15);
 const DEFAULT_LINK_CACHE_SECS: u64 = 120;
 const MAX_RECURSIVE_DIRECTORIES: usize = 10_000;
-const MP4_PROBE_BYTES: u64 = 1024 * 1024;
+const MP4_PROBE_PREFIX_BYTES: u64 = 256 * 1024;
 const MAX_MP4_BOX_HOPS: usize = 16;
 const MP4_TRAILING_PROBE_BYTES: u64 = 128;
 const PARALLEL_STREAM_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
@@ -134,6 +134,7 @@ struct QuarkCloudInner {
     link_cache_ttl: Duration,
     playable_sizes: Mutex<HashMap<String, PlayableSizeCacheEntry>>,
     in_flight_probes: Mutex<ProbeFlights>,
+    prewarm_permits: Arc<Semaphore>,
     chunk_semaphore: Arc<Semaphore>,
     edge_relay: Option<EdgeRelay>,
 }
@@ -414,6 +415,7 @@ impl QuarkCloud {
                 link_cache_ttl,
                 playable_sizes: Mutex::new(HashMap::new()),
                 in_flight_probes: Mutex::new(HashMap::new()),
+                prewarm_permits: Arc::new(Semaphore::new(4)),
                 chunk_semaphore: Arc::new(Semaphore::new(GLOBAL_CHUNK_LIMIT)),
                 edge_relay,
             }),
@@ -432,6 +434,32 @@ impl QuarkCloud {
         &self,
     ) -> Result<(&str, Arc<CatalogSnapshot>), QuarkCloudError> {
         Ok((&self.inner.etag_boot_nonce, self.load_catalog().await?))
+    }
+
+    pub(crate) fn etag_boot_nonce(&self) -> &str {
+        &self.inner.etag_boot_nonce
+    }
+
+    /// 仅供列表展示，媒体访问和归属校验仍须等待软过期目录刷新。
+    pub async fn catalog_snapshot_swr(&self) -> Result<Arc<CatalogSnapshot>, QuarkCloudError> {
+        let ttl = self.inner.cache_ttl;
+        if !ttl.is_zero()
+            && let Some(snapshot) = self.inner.catalog.lock().await.as_ref()
+        {
+            let age = snapshot.loaded_at.elapsed();
+            if age < ttl {
+                return Ok(Arc::clone(snapshot));
+            }
+            let hard_ttl = ttl.saturating_mul(10).max(Duration::from_secs(600));
+            if age < hard_ttl {
+                let cloud = self.clone();
+                tokio::spawn(async move {
+                    let _ = cloud.refresh_catalog(None).await;
+                });
+                return Ok(Arc::clone(snapshot));
+            }
+        }
+        self.refresh_catalog(None).await
     }
 
     #[cfg(test)]
@@ -468,6 +496,20 @@ impl QuarkCloud {
 
     pub fn supports_edge_direct(&self) -> bool {
         self.inner.edge_relay.is_some()
+    }
+
+    pub fn prewarm_edge_lease(&self, id: String) {
+        if !self.supports_edge_direct() {
+            return;
+        }
+        let Ok(permit) = self.inner.prewarm_permits.clone().try_acquire_owned() else {
+            return;
+        };
+        let cloud = self.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ = cloud.edge_lease(&id, false).await;
+        });
     }
 
     /// 为已登录用户生成不包含夸克凭据的短时边缘播放地址。
@@ -849,7 +891,7 @@ impl QuarkCloud {
         let mut state = Mp4ProbeState::Prefix;
         let playable_size = loop {
             let (start, limit) = match state {
-                Mp4ProbeState::Prefix => (0, MP4_PROBE_BYTES),
+                Mp4ProbeState::Prefix => (0, MP4_PROBE_PREFIX_BYTES),
                 Mp4ProbeState::ContinueAt { offset, .. } => {
                     if hops == MAX_MP4_BOX_HOPS || source_size - offset < 8 {
                         return Err(QuarkCloudError::Unavailable);
@@ -3039,7 +3081,7 @@ mod tests {
         assert_eq!(android.playable_size, 48);
         assert_eq!(
             *mock.media_ranges.lock().unwrap(),
-            ["bytes=0-1048575", "bytes=48-175"]
+            ["bytes=0-262143", "bytes=48-175"]
         );
         server.abort();
     }
@@ -3073,6 +3115,124 @@ mod tests {
         assert_eq!(cloud.publish_catalog(entries).await.generation, 4);
         assert_eq!(cloud.publish_catalog(vec![]).await.generation, 5);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn 列表软过期立即返回旧快照且后台单飞发布新代次并同步校验媒体() {
+        let (mock, server) = start_mock_quark().await;
+        let dir = tempdir().unwrap();
+        let cloud = mock_cloud(&mock, &dir.path().join("cookie.txt")).await;
+        let initial = cloud.catalog_snapshot_swr().await.unwrap();
+        assert!(Arc::ptr_eq(
+            &initial,
+            &cloud.catalog_snapshot_swr().await.unwrap()
+        ));
+        drop(initial);
+        let old = age_catalog(&cloud, 60).await;
+        mock.directories
+            .lock()
+            .unwrap()
+            .insert("child".into(), json!([]));
+
+        let flight = start_stale_refresh(&cloud, &old).await;
+        let lookup = cloud.find_entry("video");
+        tokio::pin!(lookup);
+        assert!(futures_util::poll!(&mut lookup).is_pending());
+        let latest = wait_for_flight(flight).await.unwrap();
+        assert_eq!(latest.revision, old.revision + 1);
+        assert_eq!(latest.generation, old.generation + 1);
+        assert!(latest.get("video").is_none());
+        assert!(matches!(lookup.await, Err(QuarkCloudError::NotFound)));
+        assert_eq!(
+            cloud.inner.missing_ids.lock().await["video"].0,
+            latest.revision
+        );
+        assert!(Arc::ptr_eq(
+            &latest,
+            &cloud.catalog_snapshot_swr().await.unwrap()
+        ));
+        assert_eq!(mock.catalog_requests.lock().unwrap().len(), 2);
+        server.abort();
+    }
+
+    async fn age_catalog(cloud: &QuarkCloud, seconds: u64) -> Arc<CatalogSnapshot> {
+        let mut catalog = cloud.inner.catalog.lock().await;
+        let snapshot = catalog.as_mut().unwrap();
+        Arc::get_mut(snapshot).unwrap().loaded_at = Instant::now() - Duration::from_secs(seconds);
+        Arc::clone(snapshot)
+    }
+
+    async fn start_stale_refresh(
+        cloud: &QuarkCloud,
+        old: &Arc<CatalogSnapshot>,
+    ) -> Flight<Arc<CatalogSnapshot>> {
+        // 暂停上游，确保旧快照先返回，并单独观察后台发起的刷新。
+        let _blocked = cloud.inner.api_request_lock.lock().await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for _ in 0..3 {
+                assert!(Arc::ptr_eq(
+                    old,
+                    &cloud.catalog_snapshot_swr().await.unwrap()
+                ));
+            }
+            loop {
+                if let Some(flight) = cloud.inner.in_flight_catalog.lock().await.clone() {
+                    return flight;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn 列表后台刷新失败保留原快照且媒体校验仍同步报错() {
+        let (mock, server) = start_mock_quark().await;
+        let dir = tempdir().unwrap();
+        let mut cloud = mock_cloud(&mock, &dir.path().join("cookie.txt")).await;
+        Arc::get_mut(&mut cloud.inner).unwrap().cache_ttl = Duration::from_secs(120);
+        cloud.load_catalog().await.unwrap();
+        let old = age_catalog(&cloud, 601).await;
+        *mock.catalog_status.lock().unwrap() = StatusCode::BAD_GATEWAY;
+        let flight = start_stale_refresh(&cloud, &old).await;
+        assert!(matches!(
+            wait_for_flight(flight).await,
+            Err(QuarkCloudError::Unavailable)
+        ));
+        assert!(Arc::ptr_eq(
+            &old,
+            cloud.inner.catalog.lock().await.as_ref().unwrap()
+        ));
+        assert!(matches!(
+            cloud.find_entry("video").await,
+            Err(QuarkCloudError::Unavailable)
+        ));
+        assert_eq!(mock.catalog_requests.lock().unwrap().len(), 3);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn 列表硬过期或缓存禁用时必须同步刷新() {
+        for (ttl, age) in [(30, 600), (120, 1200), (0, 0)] {
+            let (mock, server) = start_mock_quark().await;
+            let dir = tempdir().unwrap();
+            let mut cloud = mock_cloud(&mock, &dir.path().join("cookie.txt")).await;
+            Arc::get_mut(&mut cloud.inner).unwrap().cache_ttl = Duration::from_secs(ttl);
+            cloud.catalog_snapshot_swr().await.unwrap();
+            let old = age_catalog(&cloud, age).await;
+            *mock.catalog_status.lock().unwrap() = StatusCode::BAD_GATEWAY;
+            assert!(matches!(
+                cloud.catalog_snapshot_swr().await,
+                Err(QuarkCloudError::Unavailable)
+            ));
+            *mock.catalog_status.lock().unwrap() = StatusCode::OK;
+            let latest = cloud.catalog_snapshot_swr().await.unwrap();
+            assert_eq!(latest.revision, old.revision + 1);
+            assert_eq!(latest.generation, old.generation);
+            assert_eq!(mock.catalog_requests.lock().unwrap().len(), 3);
+            server.abort();
+        }
     }
 
     #[tokio::test]
@@ -3185,6 +3345,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn 边缘跳转不等待预热且四个许可耗尽后跳过并与回源共享单飞() {
+        use crate::{api::tests::test_app_with_cloud, cloud::CloudSource};
+        use axum::http::{Request, header::LOCATION};
+        use tokio::time::timeout;
+        use tower::ServiceExt;
+
+        let (mock, server) = start_mock_quark().await;
+        let dir = tempdir().unwrap();
+        let mut cloud = mock_cloud(&mock, &dir.path().join("cookie.txt")).await;
+        cloud.prewarm_edge_lease("photo".into());
+        assert_eq!(cloud.inner.prewarm_permits.available_permits(), 4);
+        Arc::get_mut(&mut cloud.inner).unwrap().edge_relay = Some(crate::edge::tests::relay());
+        cloud.load_catalog().await.unwrap();
+        let (_root, app) = test_app_with_cloud(Some(CloudSource::Quark(cloud.clone())));
+        let request = Request::builder()
+            .uri("/api/v1/cloud/media/video/direct")
+            .header(
+                "authorization",
+                format!("Bearer {}", crate::auth::TEST_SESSION_TOKEN),
+            )
+            .body(Body::empty())
+            .unwrap();
+
+        // 目录已就绪，阻止直链请求完成，验证跳转不等待租约。
+        let blocked = cloud.inner.api_request_lock.lock().await;
+        let response = timeout(Duration::from_secs(3), app.oneshot(request))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert!(
+            response.headers()[LOCATION]
+                .to_str()
+                .unwrap()
+                .starts_with("https://edge.example.test/")
+        );
+        let permits = &cloud.inner.prewarm_permits;
+        assert_eq!(permits.available_permits(), 3);
+        for _ in 0..3 {
+            cloud.prewarm_edge_lease("video".into());
+        }
+        assert_eq!(permits.available_permits(), 0);
+        cloud.prewarm_edge_lease("photo".into());
+        let media = huawei_mp4();
+        mock.responses.lock().unwrap().extend([
+            full_probe(media.clone()),
+            partial_response("bytes 48-175/9437184", media[48..].to_vec()),
+        ]);
+        drop(blocked);
+        let lease = cloud.edge_lease("video", false).await.unwrap();
+        assert_eq!(lease.playable_size, 48);
+        let _returned = timeout(Duration::from_secs(3), permits.acquire_many(4))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*mock.downloads.lock().unwrap(), 1);
+        assert_eq!(
+            *mock.media_ranges.lock().unwrap(),
+            ["bytes=0-262143", "bytes=48-175"]
+        );
+        assert!(
+            !cloud
+                .inner
+                .resolved_links
+                .lock()
+                .await
+                .contains_key("photo")
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn 直链并发普通解析与强刷各请求一次且旧链接失效不误删新链接() {
         let (mock, server) = start_mock_quark().await;
         let directory = tempdir().unwrap();
@@ -3273,8 +3505,8 @@ mod tests {
     }
 
     fn full_probe(mut prefix: Vec<u8>) -> AxumResponse {
-        prefix.resize(MP4_PROBE_BYTES as usize, 0);
-        partial_response("bytes 0-1048575/9437184", prefix)
+        prefix.resize(MP4_PROBE_PREFIX_BYTES as usize, 0);
+        partial_response("bytes 0-262143/9437184", prefix)
     }
 
     fn large_moov_probe() -> AxumResponse {
@@ -3292,7 +3524,7 @@ mod tests {
         let media = huawei_mp4();
         for head in [
             AxumResponse::new(Body::from(media[..24].to_vec())),
-            partial_response("bytes 0-1048575/9437184", media[..24].to_vec()),
+            partial_response("bytes 0-262143/9437184", media[..24].to_vec()),
         ] {
             mock.responses.lock().unwrap().push_back(head);
             assert!(matches!(
@@ -3315,6 +3547,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn 前缀末八字节容纳_mdat_头时一次探测即确认完整视频() {
+        let (mock, server) = start_mock_quark().await;
+        let directory = tempdir().unwrap();
+        let cloud = mock_cloud(&mock, &directory.path().join("cookie.txt")).await;
+        let mut prefix = huawei_mp4()[..32].to_vec();
+        let mdat_offset = 256 * 1024 - 8u32;
+        prefix[24..28].copy_from_slice(&(mdat_offset - 24).to_be_bytes());
+        prefix.resize(mdat_offset as usize, 0);
+        prefix.extend_from_slice(&(9 * 1024 * 1024 - mdat_offset).to_be_bytes());
+        prefix.extend_from_slice(b"mdat");
+        mock.responses.lock().unwrap().push_back(full_probe(prefix));
+
+        let lease = cloud.edge_lease("video", false).await.unwrap();
+        assert_eq!(lease.playable_size, 9 * 1024 * 1024);
+        assert_eq!(*mock.media_ranges.lock().unwrap(), ["bytes=0-262143"]);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn 大_moov_只跳读十六字节_mdat_头并裁剪华为尾部() {
         let (mock, server) = start_mock_quark().await;
         let directory = tempdir().unwrap();
@@ -3330,7 +3581,7 @@ mod tests {
         assert_eq!(
             *mock.media_ranges.lock().unwrap(),
             [
-                "bytes=0-1048575",
+                "bytes=0-262143",
                 "bytes=2097152-2097167",
                 "bytes=2097168-2097295"
             ]
@@ -3457,7 +3708,7 @@ mod tests {
         assert_eq!(*mock.downloads.lock().unwrap(), 2);
         assert_eq!(
             *mock.media_ranges.lock().unwrap(),
-            ["bytes=0-1048575", "bytes=0-1048575", "bytes=48-175"]
+            ["bytes=0-262143", "bytes=0-262143", "bytes=48-175"]
         );
 
         cloud.inner.playable_sizes.lock().await.clear();
@@ -3483,8 +3734,9 @@ mod tests {
         let directory = tempdir().unwrap();
         let cloud = mock_cloud(&mock, &directory.path().join("cookie.txt")).await;
         // 声明 8 GiB，只发送探测窗口后保持连接，整包读取将无法完成。
-        let body = stream::once(async { Ok::<_, io::Error>(vec![0; MP4_PROBE_BYTES as usize]) })
-            .chain(stream::pending());
+        let body =
+            stream::once(async { Ok::<_, io::Error>(vec![0; MP4_PROBE_PREFIX_BYTES as usize]) })
+                .chain(stream::pending());
         mock.responses.lock().unwrap().push_back(
             AxumResponse::builder()
                 .header(CONTENT_LENGTH, 8_u64 << 30)
@@ -3496,7 +3748,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(lease.playable_size, 9 * 1024 * 1024);
-        assert_eq!(*mock.media_range.lock().unwrap(), "bytes=0-1048575");
+        assert_eq!(*mock.media_range.lock().unwrap(), "bytes=0-262143");
         server.abort();
     }
 
@@ -3506,7 +3758,7 @@ mod tests {
         let directory = tempdir().unwrap();
         let cloud = mock_cloud(&mock, &directory.path().join("cookie.txt")).await;
         for head in [
-            partial_response("bytes 1-1048576/9437184", Body::empty()),
+            partial_response("bytes 1-262144/9437184", Body::empty()),
             partial_response("bytes 0-23/9437184", Body::empty()),
             AxumResponse::builder()
                 .status(206)
