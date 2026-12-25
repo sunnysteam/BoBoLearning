@@ -57,6 +57,17 @@ class CommentThread extends ChangeNotifier {
 
   static String _message(Object error) => error is CommentsException ? error.message : '评论操作失败，请重试';
 
+  /// 使用列表接口已返回的正整数评论总数预填初值，避免切集后立即重复请求 count 接口。
+  /// 不预填 0 值（避免把后端聚合降级或旧字段缺省误当新鲜零值），也不覆盖已有加载或发送结果。
+  void seedCount(int count) {
+    if (_disposed || count <= 0 || total != null || loaded || _countLoading || _revision != 0) {
+      return;
+    }
+    total = count;
+    countError = null;
+    _countAt = DateTime.now();
+  }
+
   Future<void> loadCount() async {
     if (_disposed ||
         _countLoading ||

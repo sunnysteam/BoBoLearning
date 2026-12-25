@@ -137,4 +137,20 @@ void main() {
     );
     await expectLater(api.fetch(commentRef), throwsA(isA<CommentsException>()));
   });
+  test('seedCount 仅预填正整数评论数并免除 30 秒内重复请求，不覆盖真实加载与零值', () async {
+    final h = CommentsHarness();
+    final thread = h.model.thread(commentRef);
+    thread.seedCount(0);
+    expect(thread.total, isNull);
+
+    thread.seedCount(7);
+    expect(thread.total, 7);
+    await thread.loadCount();
+    expect(h.requests, isEmpty);
+
+    // 已有计数后再次 seedCount 不会覆盖已有状态。
+    thread.seedCount(99);
+    expect(thread.total, 7);
+    h.model.dispose();
+  });
 }

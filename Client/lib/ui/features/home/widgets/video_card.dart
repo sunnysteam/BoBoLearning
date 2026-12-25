@@ -1,5 +1,6 @@
 import 'package:bobo_learning/domain/models/video_item.dart';
 import 'package:bobo_learning/ui/core/app_theme.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 /// 首页书架与文件夹详情页共用的视频封面卡片。
@@ -21,9 +22,12 @@ class VideoCard extends StatelessWidget {
   Widget build(BuildContext context) {
     const accentColors = [AppColors.teal, AppColors.coral, AppColors.sky, AppColors.sunshine];
     final accent = accentColors[colorIndex % accentColors.length];
-    final titleStyle = Theme.of(context).textTheme.titleMedium;
-    final titleSlotHeight = _measureTwoLineTitleHeight(context, titleStyle);
     final hasInfo = info != null;
+    final titleStyle = hasInfo ? null : Theme.of(context).textTheme.titleMedium;
+    final titleSlotHeight = hasInfo ? 24.0 : _measureTwoLineTitleHeight(context, titleStyle);
+    final decodeCacheWidth = kIsWeb
+        ? null
+        : (280 * MediaQuery.devicePixelRatioOf(context)).round().clamp(160, 1200);
     return Semantics(
       button: true,
       label: '播放${video.title}',
@@ -43,22 +47,20 @@ class VideoCard extends StatelessWidget {
                 child: Stack(
                   fit: StackFit.expand,
                   children: [
-                    Hero(
-                      tag: '封面-${video.id}',
-                      child: Image.network(
-                        video.coverUri.toString(),
-                        headers: video.httpHeaders,
-                        fit: BoxFit.cover,
-                        loadingBuilder: (context, child, progress) {
-                          if (progress == null) {
-                            return child;
-                          }
-                          return _CoverPlaceholder(accent: accent, loading: true);
-                        },
-                        errorBuilder: (context, error, stackTrace) {
-                          return _CoverPlaceholder(accent: accent, loading: false);
-                        },
-                      ),
+                    Image.network(
+                      video.coverUri.toString(),
+                      headers: video.httpHeaders,
+                      cacheWidth: decodeCacheWidth,
+                      fit: BoxFit.cover,
+                      loadingBuilder: (context, child, progress) {
+                        if (progress == null) {
+                          return child;
+                        }
+                        return _CoverPlaceholder(accent: accent, loading: true);
+                      },
+                      errorBuilder: (context, error, stackTrace) {
+                        return _CoverPlaceholder(accent: accent, loading: false);
+                      },
                     ),
                     Positioned(
                       right: 12,
@@ -127,14 +129,25 @@ class VideoCard extends StatelessWidget {
   }
 }
 
-/// 根据当前字体和系统文字缩放计算固定的两行标题高度。
+(TextStyle?, TextScaler, TextDirection)? _cachedTitleHeightKey;
+double? _cachedTitleHeightValue;
+
+/// 根据当前字体、文字缩放和文本方向计算并缓存固定的两行标题高度。
 double _measureTwoLineTitleHeight(BuildContext context, TextStyle? style) {
+  final scaler = MediaQuery.textScalerOf(context);
+  final direction = Directionality.of(context);
+  final key = (style, scaler, direction);
+  if (_cachedTitleHeightKey == key && _cachedTitleHeightValue != null) {
+    return _cachedTitleHeightValue!;
+  }
   final painter = TextPainter(
     text: TextSpan(text: '标题Ag\n标题Ag', style: style),
     maxLines: 2,
-    textDirection: Directionality.of(context),
-    textScaler: MediaQuery.textScalerOf(context),
+    textDirection: direction,
+    textScaler: scaler,
   )..layout();
+  _cachedTitleHeightKey = key;
+  _cachedTitleHeightValue = painter.height;
   return painter.height;
 }
 

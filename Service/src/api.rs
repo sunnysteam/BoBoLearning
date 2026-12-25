@@ -460,12 +460,11 @@ async fn set_favorite(
                 } else {
                     CloudMediaKind::Photo
                 };
-                let entries = match cloud.list_media(kind).await {
-                    Ok(entries) => entries,
+                let entry = match cloud.find_media(kind, &input.media_id).await {
+                    Ok(entry) => entry,
                     Err(error) => return cloud_error_response(error),
                 };
-                let Some(entry) = entries.into_iter().find(|entry| entry.id == input.media_id)
-                else {
+                let Some(entry) = entry else {
                     return error_response(
                         StatusCode::NOT_FOUND,
                         "media_not_found",
@@ -1160,7 +1159,7 @@ mod tests {
     use std::fs;
 
     use axum::{
-        body::Body,
+        body::{Body, Bytes},
         http::header::{ACCESS_CONTROL_ALLOW_ORIGIN, ORIGIN},
     };
     use futures_util::stream;
@@ -1472,6 +1471,47 @@ mod tests {
             .unwrap();
         let json = request_json(&app, request, StatusCode::BAD_REQUEST).await;
         assert_eq!(json["error"]["code"], "invalid_comment");
+    }
+
+    #[tokio::test]
+    async fn 云端收藏和评论区分目录缺失分类错配和来源变化() {
+        let cloud = crate::quark::QuarkCloud::with_cached_items_for_tests(vec![
+            crate::cloud::CloudMediaItem {
+                id: "photo".into(),
+                file_name: "照片.jpg".into(),
+                size_bytes: 1024,
+                modified_at: 1_700_000_000,
+                kind: CloudMediaKind::Photo,
+            },
+        ])
+        .await;
+        let (_root, app, _) = test_app_with_cloud(Some(CloudSource::Quark(cloud)));
+        let (_disabled_root, disabled, _) = test_app();
+        for (router, id, status, code) in [
+            (&app, "missing", StatusCode::NOT_FOUND, "media_not_found"),
+            (&app, "photo", StatusCode::NOT_FOUND, "media_not_found"),
+            (&disabled, "photo", StatusCode::CONFLICT, "source_changed"),
+        ] {
+            for (endpoint, mut payload) in [
+                ("favorites", serde_json::json!({"isFavorite":true})),
+                (
+                    "comments",
+                    serde_json::json!({"content":"一起看","requestId":"check-media-id"}),
+                ),
+            ] {
+                payload["category"] = "cloud_video".into();
+                payload["source"] = "quark".into();
+                payload["mediaId"] = id.into();
+                let request = Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/{endpoint}"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap();
+                let json = request_json(router, request, status).await;
+                assert_eq!(json["error"]["code"], code);
+            }
+        }
     }
 
     #[tokio::test]
@@ -2351,7 +2391,10 @@ mod tests {
     #[tokio::test]
     async fn 夸克并发分片响应保持顺序与_range_响应头() {
         let response = proxy_cloud_content_response(CloudContentResponse::Streamed {
-            stream: Box::pin(stream::iter([Ok(b"23".to_vec()), Ok(b"45".to_vec())])),
+            stream: Box::pin(stream::iter([
+                Ok(Bytes::from_static(b"23")),
+                Ok(Bytes::from_static(b"45")),
+            ])),
             status: reqwest::StatusCode::PARTIAL_CONTENT,
             content_length: 4,
             content_range: Some("bytes 2-5/10".to_owned()),

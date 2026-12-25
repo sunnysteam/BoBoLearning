@@ -1,6 +1,7 @@
 import 'dart:ui' as ui;
 
 import 'package:bobo_learning/ui/core/app_liquid_glass.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
@@ -222,20 +223,25 @@ class ViewerBackdrop extends StatelessWidget {
   final ImageProvider<Object> image;
 
   @override
-  Widget build(BuildContext context) => ExcludeSemantics(
-    child: RepaintBoundary(
-      child: ClipRect(
-        child: ImageFiltered(
-          imageFilter: ui.ImageFilter.blur(sigmaX: 28, sigmaY: 28),
-          child: Image(
-            image: image,
-            fit: BoxFit.cover,
-            color: Colors.black.withValues(alpha: 0.76),
-            colorBlendMode: BlendMode.darken,
-            errorBuilder: (_, _, _) => const SizedBox.expand(),
+  Widget build(BuildContext context) {
+    final resolvedImage = !kIsWeb && image is NetworkImage
+        ? ResizeImage(image, width: 160)
+        : image;
+    return ExcludeSemantics(
+      child: RepaintBoundary(
+        child: ClipRect(
+          child: ImageFiltered(
+            imageFilter: ui.ImageFilter.blur(sigmaX: 28, sigmaY: 28),
+            child: Image(
+              image: resolvedImage,
+              fit: BoxFit.cover,
+              color: Colors.black.withValues(alpha: 0.76),
+              colorBlendMode: BlendMode.darken,
+              errorBuilder: (_, _, _) => const SizedBox.expand(),
+            ),
           ),
         ),
       ),
-    ),
-  );
+    );
+  }
 }

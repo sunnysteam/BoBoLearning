@@ -105,6 +105,35 @@ void main() {
       viewModel.dispose();
     });
 
+    test('相邻预加载控制器在初始化期间转为独占视图后立即释放，不在后台驻留', () async {
+      final exclusivePreload = _FakePlaybackController(
+        playShouldFail: false,
+        playGate: null,
+        initializeGate: null,
+        usesExclusiveVideoView: true,
+      );
+      final current = _FakePlaybackController(
+        playShouldFail: false,
+        playGate: null,
+        initializeGate: null,
+        usesExclusiveVideoView: false,
+      );
+      var count = 0;
+      final viewModel = PlayerViewModel(
+        items: [_video('1'), _video('2')],
+        initialIndex: 0,
+        controllerFactory: _DynamicPlaybackFactory(() => count++ == 0 ? current : exclusivePreload),
+      );
+
+      await viewModel.initialize();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(current.wasDisposed, isFalse);
+      expect(exclusivePreload.wasDisposed, isTrue);
+      expect(viewModel.controllerAt(1), isNull);
+      viewModel.dispose();
+    });
+
     test('退出播放页时清空并等待所有播放控制器释放', () async {
       final factory = _FakePlaybackControllerFactory();
       final viewModel = PlayerViewModel(
@@ -510,6 +539,15 @@ class _FakePlaybackController extends PlaybackController {
       errorMessage: _snapshot.errorMessage,
     );
   }
+}
+
+class _DynamicPlaybackFactory implements PlaybackControllerFactory {
+  const _DynamicPlaybackFactory(this.createController);
+
+  final PlaybackController Function() createController;
+
+  @override
+  PlaybackController create(Uri streamUri, {Uri? hlsUri}) => createController();
 }
 
 class _ConfigurableFactory implements ConfigurablePlaybackControllerFactory {

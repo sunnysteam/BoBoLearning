@@ -549,12 +549,13 @@ class _PlayerPageState extends State<PlayerPage> {
 
   Widget _buildBottomControls(bool desktop, bool compact) {
     final controller = widget.viewModel.currentController;
+    final visible = _controlsVisible || widget.viewModel.isMutedForAutoPlay;
     return Positioned(
       left: 0,
       right: 0,
       bottom: 0,
       child: ViewerChrome(
-        visible: _controlsVisible || widget.viewModel.isMutedForAutoPlay,
+        visible: visible,
         bottom: true,
         animate: !kIsWeb,
         child: SafeArea(
@@ -569,8 +570,9 @@ class _PlayerPageState extends State<PlayerPage> {
                   desktop ? 28 : 16,
                   compact ? 8 : 18,
                 ),
+                // 控制栏隐藏时不订阅高频播放进度通知，避免后台每秒重绘进度条；唤出后自动同步最新进度。
                 child: ListenableBuilder(
-                  listenable: controller ?? widget.viewModel,
+                  listenable: visible ? (controller ?? widget.viewModel) : widget.viewModel,
                   builder: (context, _) {
                     final snapshot = widget.viewModel.currentSnapshot;
                     final durationMs = snapshot.duration.inMilliseconds;
@@ -754,16 +756,24 @@ class _PlayerPageState extends State<PlayerPage> {
         child: Center(child: _LoadingFeedback(message: '正在准备视频…')),
       );
     }
-    return ListenableBuilder(
-      listenable: controller,
-      builder: (context, _) {
-        final snapshot = controller.snapshot;
-        if (widget.viewModel.currentErrorMessage != null) {
+    return _PlaybackStateSelector<
+      ({bool isCompleted, bool isInitialized, bool isBuffering, bool isPlaying, String? error})
+    >(
+      controller: controller,
+      selector: (snapshot) => (
+        isCompleted: snapshot.isCompleted,
+        isInitialized: snapshot.isInitialized,
+        isBuffering: snapshot.isBuffering,
+        isPlaying: snapshot.isPlaying,
+        error: widget.viewModel.currentErrorMessage ?? snapshot.errorMessage,
+      ),
+      builder: (context, state) {
+        if (state.error != null) {
           return const KeyedSubtree(key: ValueKey('中央反馈-隐藏'), child: SizedBox.shrink());
         }
         // 结束态必须高于缓冲态。浏览器可能在 ended 前后留下最后一次 waiting，
         // 即使收到组合状态，也只绘制重播入口，不能再创建缓冲反馈层。
-        if (snapshot.isCompleted) {
+        if (state.isCompleted) {
           return Center(
             child: KeyedSubtree(
               key: const ValueKey('中央反馈-重播'),
@@ -771,23 +781,23 @@ class _PlayerPageState extends State<PlayerPage> {
             ),
           );
         }
-        if (!snapshot.isInitialized || snapshot.isBuffering) {
+        if (!state.isInitialized || state.isBuffering) {
           return Center(
             child: KeyedSubtree(
               key: ValueKey(
-                !snapshot.isInitialized
+                !state.isInitialized
                     ? '中央反馈-准备'
                     : _isBufferingSlow
                     ? '中央反馈-慢缓冲'
                     : '中央反馈-缓冲',
               ),
               child: _LoadingFeedback(
-                message: !snapshot.isInitialized
+                message: !state.isInitialized
                     ? '正在准备视频…'
                     : _isBufferingSlow
                     ? '网络有点慢，仍在努力加载'
                     : '正在缓冲，请稍候',
-                onRetry: snapshot.isBuffering && _isBufferingSlow
+                onRetry: state.isBuffering && _isBufferingSlow
                     ? widget.viewModel.retryCurrent
                     : null,
               ),
@@ -795,7 +805,7 @@ class _PlayerPageState extends State<PlayerPage> {
           );
         }
         if (widget.viewModel.isAutoPlayPending ||
-            (snapshot.isPlaying && !widget.viewModel.requiresUserPlay)) {
+            (state.isPlaying && !widget.viewModel.requiresUserPlay)) {
           return const KeyedSubtree(key: ValueKey('中央反馈-隐藏'), child: SizedBox.shrink());
         }
         return Center(
@@ -849,21 +859,24 @@ class _VideoPage extends StatelessWidget {
           constraints: const BoxConstraints(maxWidth: 1440),
           child: controller == null
               ? _cover()
-              : ListenableBuilder(
-                  listenable: controller!,
-                  builder: (context, _) {
-                    final snapshot = controller!.snapshot;
-                    final resolvedError = errorMessage ?? snapshot.errorMessage;
-                    if (resolvedError != null) {
-                      return _VideoError(message: resolvedError, onRetry: onRetry);
+              : _PlaybackStateSelector<({bool isInitialized, double aspectRatio, String? error})>(
+                  controller: controller!,
+                  selector: (snapshot) => (
+                    isInitialized: snapshot.isInitialized,
+                    aspectRatio: snapshot.aspectRatio,
+                    error: errorMessage ?? snapshot.errorMessage,
+                  ),
+                  builder: (context, state) {
+                    if (state.error != null) {
+                      return _VideoError(message: state.error!, onRetry: onRetry);
                     }
-                    if (!snapshot.isInitialized) {
+                    if (!state.isInitialized) {
                       return _cover();
                     }
                     return Center(
                       child: AspectRatio(
                         key: Key('视频画面-${video.id}'),
-                        aspectRatio: snapshot.aspectRatio,
+                        aspectRatio: state.aspectRatio,
                         child: ClipRRect(
                           borderRadius: BorderRadius.circular(borderRadius),
                           child: ColoredBox(color: Colors.black, child: controller!.buildVideo()),
@@ -883,6 +896,59 @@ class _VideoPage extends StatelessWidget {
     fit: BoxFit.contain,
     errorBuilder: (_, _, _) => const SizedBox.expand(),
   );
+}
+
+class _PlaybackStateSelector<T> extends StatefulWidget {
+  const _PlaybackStateSelector({
+    required this.controller,
+    required this.selector,
+    required this.builder,
+  });
+
+  final PlaybackController controller;
+  final T Function(PlaybackSnapshot snapshot) selector;
+  final Widget Function(BuildContext context, T value) builder;
+
+  @override
+  State<_PlaybackStateSelector<T>> createState() => _PlaybackStateSelectorState<T>();
+}
+
+class _PlaybackStateSelectorState<T> extends State<_PlaybackStateSelector<T>> {
+  late T _value;
+
+  @override
+  void initState() {
+    super.initState();
+    _value = widget.selector(widget.controller.snapshot);
+    widget.controller.addListener(_handleChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant _PlaybackStateSelector<T> oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.controller, widget.controller)) {
+      oldWidget.controller.removeListener(_handleChanged);
+      widget.controller.addListener(_handleChanged);
+    }
+    _value = widget.selector(widget.controller.snapshot);
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_handleChanged);
+    super.dispose();
+  }
+
+  void _handleChanged() {
+    final next = widget.selector(widget.controller.snapshot);
+    if (next == _value || !mounted) {
+      return;
+    }
+    setState(() => _value = next);
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.builder(context, _value);
 }
 
 class _TimeLabel extends StatelessWidget {

@@ -615,6 +615,56 @@ void main() {
     expect(find.byKey(const Key('开启声音按钮')), findsNothing);
     expect(controller.volumeChanges, [0, 1]);
   });
+
+  testWidgets('播放进度高频推进时不会重复调用 buildVideo 重建视频容器', (tester) async {
+    final controller = _ControllablePlaybackController();
+    final viewModel = PlayerViewModel(
+      items: [_video('1', '认识花朵')],
+      initialIndex: 0,
+      controllerFactory: _FixedPlaybackControllerFactory(controller),
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.light,
+        home: PlayerPage(viewModel: viewModel),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final buildsAfterInit = controller.buildVideoCount;
+
+    for (var second = 1; second <= 10; second += 1) {
+      await controller.seekTo(Duration(seconds: second));
+      await tester.pump();
+    }
+
+    expect(controller.buildVideoCount, buildsAfterInit);
+  });
+
+  testWidgets('暂停态直接进入错误态时隐藏中央播放按钮', (tester) async {
+    final controller = _ControllablePlaybackController();
+    final viewModel = PlayerViewModel(
+      items: [_video('1', '认识花朵')],
+      initialIndex: 0,
+      controllerFactory: _FixedPlaybackControllerFactory(controller),
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.light,
+        home: PlayerPage(viewModel: viewModel),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await controller.pause();
+    await tester.pump();
+    expect(find.byKey(const Key('中央播放按钮')), findsOneWidget);
+
+    controller.fail();
+    await tester.pump();
+    expect(find.byKey(const Key('中央播放按钮')), findsNothing);
+    expect(find.byKey(const Key('视频错误重试按钮')), findsOneWidget);
+  });
 }
 
 double _mediaActionsOpacity(WidgetTester tester) =>
@@ -683,12 +733,16 @@ class _ControllablePlaybackController extends PlaybackController {
   PlaybackSnapshot _snapshot = const PlaybackSnapshot.loading();
   final List<double> volumeChanges = [];
   bool releaseStarted = false;
+  int buildVideoCount = 0;
 
   @override
   PlaybackSnapshot get snapshot => _snapshot;
 
   @override
-  Widget buildVideo() => const ColoredBox(color: Colors.black);
+  Widget buildVideo() {
+    buildVideoCount += 1;
+    return const ColoredBox(color: Colors.black);
+  }
 
   void complete() {
     _snapshot = _copySnapshot(isPlaying: false, isCompleted: true);

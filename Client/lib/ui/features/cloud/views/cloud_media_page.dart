@@ -7,6 +7,7 @@ import 'package:bobo_learning/ui/core/split_glass_header.dart';
 import 'package:bobo_learning/ui/features/cloud/services/cloud_video_item.dart';
 import 'package:bobo_learning/ui/features/cloud/view_models/cloud_media_view_model.dart';
 import 'package:bobo_learning/ui/features/cloud/views/photo_viewer_page.dart';
+import 'package:bobo_learning/ui/features/comments/widgets/comments_scope.dart';
 import 'package:bobo_learning/ui/features/home/widgets/video_card.dart';
 import 'package:bobo_learning/ui/features/player/services/playback_controller.dart';
 import 'package:bobo_learning/ui/features/player/view_models/player_view_model.dart';
@@ -124,7 +125,25 @@ class _CloudMediaPageState extends State<_CloudMediaPage> {
 
   Future<void> _openVideo(int index) async {
     final cloudItems = List<CloudMediaItem>.of(widget.viewModel.items, growable: false);
-    final items = cloudItems.map(createCloudVideoItem).toList(growable: false);
+    final items = widget.viewModel.videoItems.length == cloudItems.length
+        ? widget.viewModel.videoItems
+        : cloudItems.map(createCloudVideoItem).toList(growable: false);
+    final comments = CommentsScope.maybeOf(context);
+    if (comments != null) {
+      for (final cloudItem in cloudItems) {
+        if (cloudItem.commentCount > 0) {
+          comments
+              .thread(
+                FavoriteRef(
+                  category: FavoriteCategory.cloudVideo,
+                  source: cloudItem.source,
+                  mediaId: cloudItem.id,
+                ),
+              )
+              .seedCount(cloudItem.commentCount);
+        }
+      }
+    }
     final viewModel = PlayerViewModel(
       items: items,
       initialIndex: index,
@@ -264,9 +283,12 @@ class _CloudMediaPageState extends State<_CloudMediaPage> {
             delegate: SliverChildBuilderDelegate((context, index) {
               final item = widget.viewModel.items[index];
               if (widget.isVideo) {
+                final video = index < widget.viewModel.videoItems.length
+                    ? widget.viewModel.videoItems[index]
+                    : createCloudVideoItem(item);
                 return VideoCard(
                   key: ValueKey('cloud-${item.id}'),
-                  video: createCloudVideoItem(item),
+                  video: video,
                   colorIndex: index,
                   onTap: () => _openVideo(index),
                   info: MediaEngagementSummary(

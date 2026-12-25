@@ -62,11 +62,14 @@ class CloudMediaRepositoryImpl implements CloudMediaRepository, CloudDirectLease
     if (streamUri == null || streamUri.scheme != 'https' || streamUri.host.isEmpty) {
       throw const CloudMediaApiException('客户端直连地址不是有效的 HTTPS 地址');
     }
+    final playableSizeBytes = lease.playableSizeBytes;
+    if (playableSizeBytes == null || playableSizeBytes <= 0) {
+      throw const CloudMediaApiException('客户端直连地址缺少有效的可播放长度');
+    }
     return CloudDirectLease(
       streamUri: streamUri,
       httpHeaders: Map.unmodifiable(<String, String>{'Cookie': lease.cookie}),
-      // 兼容尚未发布新字段的服务端；发布后以服务端裁掉私有尾部的长度为准。
-      playableSizeBytes: lease.playableSizeBytes ?? item.sizeBytes,
+      playableSizeBytes: playableSizeBytes,
     );
   }
 }

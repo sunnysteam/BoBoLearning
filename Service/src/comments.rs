@@ -252,8 +252,8 @@ pub async fn create(
             } else {
                 CloudMediaKind::Photo
             };
-            match cloud.list_media(kind).await {
-                Ok(items) => items.iter().any(|i| i.id == input.media_id),
+            match cloud.find_media(kind, &input.media_id).await {
+                Ok(item) => item.is_some(),
                 Err(_) => {
                     return error_response(
                         StatusCode::SERVICE_UNAVAILABLE,

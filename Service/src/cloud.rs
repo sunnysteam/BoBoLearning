@@ -1,7 +1,7 @@
 use std::{io, pin::Pin};
 
 use anyhow::Result;
-use axum::http::HeaderMap;
+use axum::{body::Bytes, http::HeaderMap};
 use futures_util::Stream;
 use reqwest::{Method, Response, Url};
 
@@ -40,7 +40,7 @@ pub enum CloudContentResponse {
         status_override: Option<reqwest::StatusCode>,
     },
     Streamed {
-        stream: Pin<Box<dyn Stream<Item = std::result::Result<Vec<u8>, io::Error>> + Send>>,
+        stream: Pin<Box<dyn Stream<Item = io::Result<Bytes>> + Send>>,
         status: reqwest::StatusCode,
         content_length: u64,
         content_range: Option<String>,
@@ -114,6 +114,19 @@ impl CloudSource {
         match self {
             Self::Quark(cloud) => cloud
                 .list_media(kind)
+                .await
+                .map_err(CloudSourceError::Quark),
+        }
+    }
+
+    pub async fn find_media(
+        &self,
+        kind: CloudMediaKind,
+        id: &str,
+    ) -> std::result::Result<Option<CloudMediaItem>, CloudSourceError> {
+        match self {
+            Self::Quark(cloud) => cloud
+                .find_media(kind, id)
                 .await
                 .map_err(CloudSourceError::Quark),
         }

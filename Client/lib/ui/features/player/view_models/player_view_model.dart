@@ -380,7 +380,11 @@ class PlayerViewModel extends ChangeNotifier {
       return;
     }
     try {
-      await _ensureInitialized(index);
+      final controller = await _ensureInitialized(index);
+      if (!_disposed && index != _currentIndex && controller.usesExclusiveVideoView) {
+        // 相邻预加载若运行时回退成了独占 PlatformView，立刻释放避免后台驻留原生 SurfaceView。
+        _disposeController(index);
+      }
     } on Object {
       // 相邻视频预加载失败不影响当前视频，切换后仍可主动重试。
       if (index != _currentIndex) {

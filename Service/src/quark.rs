@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use axum::body::Bytes;
 use futures_util::{StreamExt, stream};
 use reqwest::{
     Client, Method, Response, StatusCode, Url,
@@ -17,7 +18,7 @@ use reqwest::{
 };
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore, watch};
 
 use crate::{
     cloud::{CloudContentResponse, CloudMediaItem, CloudMediaKind},
@@ -30,6 +31,7 @@ const REFERER_VALUE: &str = "https://pan.quark.cn/";
 const USER_AGENT_VALUE: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/3.14.2 Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch";
 const PAGE_SIZE: usize = 200;
 const DEFAULT_CATALOG_CACHE_SECS: u64 = 60;
+const MISSING_ID_TTL: Duration = Duration::from_secs(15);
 const DEFAULT_LINK_CACHE_SECS: u64 = 120;
 const MAX_RECURSIVE_DIRECTORIES: usize = 10_000;
 const MP4_PROBE_BYTES: u64 = 1024 * 1024;
@@ -38,6 +40,7 @@ const MP4_TRAILING_PROBE_BYTES: u64 = 128;
 const PARALLEL_STREAM_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
 const PARALLEL_STREAM_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 const PARALLEL_STREAM_CONCURRENCY: usize = 3;
+const GLOBAL_CHUNK_LIMIT: usize = 12;
 const PARALLEL_STREAM_ATTEMPTS: usize = 3;
 
 /// 已通过夸克目录接口校验的只读媒体条目。
@@ -85,12 +88,16 @@ struct QuarkCloudInner {
     root_path: String,
     cookie_store: CookieStore,
     api_request_lock: Mutex<()>,
-    catalog_load_lock: Mutex<()>,
-    catalog: Mutex<CatalogCache>,
+    in_flight_catalog: Mutex<Option<Flight<Arc<CatalogSnapshot>>>>,
+    catalog: Mutex<Option<Arc<CatalogSnapshot>>>,
+    missing_ids: Mutex<HashMap<String, (u64, Instant)>>,
     cache_ttl: Duration,
     resolved_links: Mutex<HashMap<String, ResolvedLinkCacheEntry>>,
+    in_flight_links: Mutex<HashMap<String, Flight<Url>>>,
     link_cache_ttl: Duration,
     playable_sizes: Mutex<HashMap<String, PlayableSizeCacheEntry>>,
+    in_flight_probes: Mutex<ProbeFlights>,
+    chunk_semaphore: Arc<Semaphore>,
     edge_relay: Option<EdgeRelay>,
 }
 
@@ -108,10 +115,32 @@ pub struct QuarkAndroidLease {
     pub playable_size: u64,
 }
 
-#[derive(Default)]
-struct CatalogCache {
-    loaded_at: Option<Instant>,
+// 每轮只发布一次结果。独立任务负责发布和清理，首个请求断开不会挂起其他等待者。
+type Flight<T> = watch::Receiver<Option<Result<T, QuarkCloudError>>>;
+type ProbeFlights = HashMap<(String, u64), Flight<(u64, Url)>>;
+
+async fn wait_for_flight<T: Clone>(mut flight: Flight<T>) -> Result<T, QuarkCloudError> {
+    flight
+        .changed()
+        .await
+        .map_err(|_| QuarkCloudError::Unavailable)?;
+    flight
+        .borrow()
+        .clone()
+        .ok_or(QuarkCloudError::Unavailable)?
+}
+
+struct CatalogSnapshot {
+    generation: u64,
+    loaded_at: Instant,
     entries: Vec<QuarkMediaEntry>,
+    index_by_id: HashMap<String, usize>,
+}
+
+impl CatalogSnapshot {
+    fn get(&self, id: &str) -> Option<&QuarkMediaEntry> {
+        self.index_by_id.get(id).map(|&index| &self.entries[index])
+    }
 }
 
 #[derive(Clone)]
@@ -218,16 +247,17 @@ impl QuarkCloud {
             None,
         )
         .unwrap();
-        *cloud.inner.catalog.lock().await = CatalogCache {
-            loaded_at: Some(Instant::now()),
-            entries: items
-                .into_iter()
-                .map(|item| QuarkMediaEntry {
-                    item,
-                    thumbnail_source: None,
-                })
-                .collect(),
-        };
+        cloud
+            .publish_catalog(
+                items
+                    .into_iter()
+                    .map(|item| QuarkMediaEntry {
+                        item,
+                        thumbnail_source: None,
+                    })
+                    .collect(),
+            )
+            .await;
         cloud
     }
 
@@ -294,12 +324,16 @@ impl QuarkCloud {
                 root_path,
                 cookie_store,
                 api_request_lock: Mutex::new(()),
-                catalog_load_lock: Mutex::new(()),
-                catalog: Mutex::new(CatalogCache::default()),
+                in_flight_catalog: Mutex::new(None),
+                catalog: Mutex::new(None),
+                missing_ids: Mutex::new(HashMap::new()),
                 cache_ttl,
                 resolved_links: Mutex::new(HashMap::new()),
+                in_flight_links: Mutex::new(HashMap::new()),
                 link_cache_ttl,
                 playable_sizes: Mutex::new(HashMap::new()),
+                in_flight_probes: Mutex::new(HashMap::new()),
+                chunk_semaphore: Arc::new(Semaphore::new(GLOBAL_CHUNK_LIMIT)),
                 edge_relay,
             }),
         })
@@ -315,13 +349,27 @@ impl QuarkCloud {
         kind: CloudMediaKind,
     ) -> std::result::Result<Vec<CloudMediaItem>, QuarkCloudError> {
         let items = self
-            .load_catalog(false)
+            .load_catalog()
             .await?
-            .into_iter()
+            .entries
+            .iter()
             .filter(|entry| entry.item.kind == kind)
-            .map(|entry| entry.item)
+            .map(|entry| entry.item.clone())
             .collect::<Vec<_>>();
         Ok(items)
+    }
+
+    pub async fn find_media(
+        &self,
+        kind: CloudMediaKind,
+        id: &str,
+    ) -> Result<Option<CloudMediaItem>, QuarkCloudError> {
+        Ok(self
+            .load_catalog()
+            .await?
+            .get(id)
+            .filter(|entry| entry.item.kind == kind)
+            .map(|entry| entry.item.clone()))
     }
 
     pub async fn ensure_entry(&self, id: &str) -> std::result::Result<(), QuarkCloudError> {
@@ -369,7 +417,7 @@ impl QuarkCloud {
         id: &str,
         force_refresh: bool,
     ) -> std::result::Result<QuarkEdgeLease, QuarkCloudError> {
-        let entry = self.find_entry(id).await?;
+        let (entry, _) = self.find_entry(id).await?;
         let url = self.resolve_download_url(id, force_refresh).await?;
         let (playable_size, url) = self.resolve_playable_size(&entry, url).await?;
         let puus = self
@@ -393,7 +441,7 @@ impl QuarkCloud {
         id: &str,
         force_refresh: bool,
     ) -> std::result::Result<QuarkAndroidLease, QuarkCloudError> {
-        let entry = self.find_entry(id).await?;
+        let (entry, _) = self.find_entry(id).await?;
         let url = self.resolve_download_url(id, force_refresh).await?;
         let (playable_size, url) = self.resolve_playable_size(&entry, url).await?;
         let puus = self
@@ -416,7 +464,7 @@ impl QuarkCloud {
         id: &str,
         method: Method,
     ) -> std::result::Result<Response, QuarkCloudError> {
-        let mut entry = self.find_entry(id).await?;
+        let (mut entry, generation) = self.find_entry(id).await?;
         let upstream_method = if method == Method::HEAD {
             Method::GET
         } else {
@@ -426,20 +474,20 @@ impl QuarkCloud {
             let source = match entry.thumbnail_source.clone() {
                 Some(source) => source,
                 None if entry.item.kind == CloudMediaKind::Photo => {
-                    self.resolve_download_url(id, attempt > 0).await?
+                    self.resolve_download_url(id, false).await?
                 }
                 None => return Err(QuarkCloudError::NotFound),
             };
             let response = self
-                .send_media_request(upstream_method.clone(), source, None)
+                .send_media_request(upstream_method.clone(), source.clone(), None)
                 .await?;
             if attempt == 0 && is_stale_media_status(response.status()) {
-                self.inner.resolved_links.lock().await.remove(id);
+                self.invalidate_download_url_if_matches(id, &source).await;
                 entry = self
-                    .load_catalog(true)
+                    .refresh_catalog(Some(generation))
                     .await?
-                    .into_iter()
-                    .find(|candidate| candidate.item.id == id)
+                    .get(id)
+                    .cloned()
                     .ok_or(QuarkCloudError::NotFound)?;
                 continue;
             }
@@ -455,7 +503,7 @@ impl QuarkCloud {
         method: Method,
         range: Option<&str>,
     ) -> std::result::Result<CloudContentResponse, QuarkCloudError> {
-        let entry = self.find_entry(id).await?;
+        let (entry, _) = self.find_entry(id).await?;
         let initial_url = self.resolve_download_url(id, false).await?;
         let (playable_size, mut url) = self.resolve_playable_size(&entry, initial_url).await?;
         for attempt in 0..2 {
@@ -482,14 +530,14 @@ impl QuarkCloud {
                 None => range.map(str::to_owned),
             };
             let response = self
-                .send_media_request(upstream_method, url, upstream_range.as_deref())
+                .send_media_request(upstream_method, url.clone(), upstream_range.as_deref())
                 .await?;
             let invalid_range =
                 sanitized.is_some_and(|plan| !matches_sanitized_range(&response, plan));
             if attempt == 0 && (invalid_range || is_stale_media_status(response.status())) {
                 drop(response);
-                self.inner.resolved_links.lock().await.remove(id);
-                url = self.resolve_download_url(id, true).await?;
+                self.invalidate_download_url_if_matches(id, &url).await;
+                url = self.resolve_download_url(id, false).await?;
                 continue;
             }
             if invalid_range {
@@ -545,9 +593,21 @@ impl QuarkCloud {
             .map(move |chunk| {
                 let cloud = cloud.clone();
                 let id = id.clone();
-                async move { cloud.fetch_parallel_chunk(&id, chunk).await }
+                async move {
+                    let permit = cloud
+                        .inner
+                        .chunk_semaphore
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(io::Error::other)?;
+                    let bytes = cloud.fetch_parallel_chunk(&id, chunk).await?;
+                    Ok((bytes, permit))
+                }
             })
-            .buffered(PARALLEL_STREAM_CONCURRENCY);
+            .buffered(PARALLEL_STREAM_CONCURRENCY)
+            // 排队等待按序交付的分片也占用全局预算。
+            .map(|result: io::Result<_>| result.map(|(bytes, _permit)| bytes));
         CloudContentResponse::Streamed {
             stream: Box::pin(stream),
             status,
@@ -557,15 +617,11 @@ impl QuarkCloud {
         }
     }
 
-    async fn fetch_parallel_chunk(
-        &self,
-        id: &str,
-        range: ByteRange,
-    ) -> std::result::Result<Vec<u8>, io::Error> {
+    async fn fetch_parallel_chunk(&self, id: &str, range: ByteRange) -> io::Result<Bytes> {
         let header = format!("bytes={}-{}", range.start, range.end);
         for attempt in 0..PARALLEL_STREAM_ATTEMPTS {
             let is_last_attempt = attempt + 1 == PARALLEL_STREAM_ATTEMPTS;
-            let url = match self.resolve_download_url(id, attempt > 0).await {
+            let url = match self.resolve_download_url(id, false).await {
                 Ok(url) => url,
                 Err(_) if !is_last_attempt => {
                     wait_before_parallel_retry(attempt).await;
@@ -574,12 +630,12 @@ impl QuarkCloud {
                 Err(_) => return Err(parallel_stream_error()),
             };
             let response = match self
-                .send_media_request(Method::GET, url, Some(&header))
+                .send_media_request(Method::GET, url.clone(), Some(&header))
                 .await
             {
                 Ok(response) => response,
                 Err(_) if !is_last_attempt => {
-                    self.inner.resolved_links.lock().await.remove(id);
+                    self.invalidate_download_url_if_matches(id, &url).await;
                     wait_before_parallel_retry(attempt).await;
                     continue;
                 }
@@ -589,7 +645,7 @@ impl QuarkCloud {
                 || response.status().is_server_error()
                 || response.status() == StatusCode::TOO_MANY_REQUESTS
             {
-                self.inner.resolved_links.lock().await.remove(id);
+                self.invalidate_download_url_if_matches(id, &url).await;
                 if !is_last_attempt {
                     wait_before_parallel_retry(attempt).await;
                     continue;
@@ -608,9 +664,9 @@ impl QuarkCloud {
                 return Err(parallel_stream_error());
             }
             match read_exact_bounded_bytes(response, expected_length).await {
-                Ok(bytes) => return Ok(bytes),
+                Ok(bytes) => return Ok(Bytes::from(bytes)),
                 Err(_) if !is_last_attempt => {
-                    self.inner.resolved_links.lock().await.remove(id);
+                    self.invalidate_download_url_if_matches(id, &url).await;
                     wait_before_parallel_retry(attempt).await;
                     continue;
                 }
@@ -637,13 +693,55 @@ impl QuarkCloud {
         if source_size < 32 {
             return Ok((source_size, initial_url));
         }
+        let mut flights = self.inner.in_flight_probes.lock().await;
         if let Some(cached) = self.inner.playable_sizes.lock().await.get(&entry.item.id)
             && cached.source_size == source_size
         {
             return Ok((cached.playable_size, initial_url));
         }
 
-        let mut url = initial_url;
+        let key = (entry.item.id.clone(), source_size);
+        let flight = flights
+            .entry(key.clone())
+            .or_insert_with(|| {
+                let (sender, receiver) = watch::channel(None);
+                let cloud = self.clone();
+                tokio::spawn(async move {
+                    let mut result = cloud
+                        .probe_playable_size(&key.0, source_size, initial_url)
+                        .await;
+                    let mut flights = cloud.inner.in_flight_probes.lock().await;
+                    if let Ok((playable_size, url)) = &mut result {
+                        // 旧链接仍可探测成功，发布前同步并发强刷已取得的新直链。
+                        if let Some(latest) = cloud.inner.resolved_links.lock().await.get(&key.0)
+                            && latest.url != *url
+                        {
+                            url.clone_from(&latest.url);
+                        }
+                        cloud.inner.playable_sizes.lock().await.insert(
+                            key.0.clone(),
+                            PlayableSizeCacheEntry {
+                                source_size,
+                                playable_size: *playable_size,
+                            },
+                        );
+                    }
+                    sender.send_replace(Some(result));
+                    flights.remove(&key);
+                });
+                receiver
+            })
+            .clone();
+        drop(flights);
+        wait_for_flight(flight).await
+    }
+
+    async fn probe_playable_size(
+        &self,
+        id: &str,
+        source_size: u64,
+        mut url: Url,
+    ) -> Result<(u64, Url), QuarkCloudError> {
         let mut refreshed = false;
         let mut hops = 0;
         let mut state = Mp4ProbeState::Prefix;
@@ -669,15 +767,11 @@ impl QuarkCloud {
                 .await?;
             if is_stale_media_status(probe.status()) {
                 drop(probe);
-                self.inner
-                    .resolved_links
-                    .lock()
-                    .await
-                    .remove(&entry.item.id);
+                self.invalidate_download_url_if_matches(id, &url).await;
                 if refreshed {
                     return Err(QuarkCloudError::Unavailable);
                 }
-                url = self.resolve_download_url(&entry.item.id, true).await?;
+                url = self.resolve_download_url(id, false).await?;
                 refreshed = true;
                 state = Mp4ProbeState::Prefix;
                 continue;
@@ -713,13 +807,6 @@ impl QuarkCloud {
                 };
             }
         };
-        self.inner.playable_sizes.lock().await.insert(
-            entry.item.id.clone(),
-            PlayableSizeCacheEntry {
-                source_size,
-                playable_size,
-            },
-        );
         Ok((playable_size, url))
     }
 
@@ -758,14 +845,57 @@ impl QuarkCloud {
         id: &str,
         force_refresh: bool,
     ) -> std::result::Result<Url, QuarkCloudError> {
+        let mut flights = self.inner.in_flight_links.lock().await;
         if !force_refresh {
-            let mut cache = self.inner.resolved_links.lock().await;
-            cache.retain(|_, entry| entry.loaded_at.elapsed() < self.inner.link_cache_ttl);
-            if let Some(entry) = cache.get(id) {
+            let cache = self.inner.resolved_links.lock().await;
+            if let Some(entry) = cache.get(id)
+                && entry.loaded_at.elapsed() < self.inner.link_cache_ttl
+            {
                 return Ok(entry.url.clone());
             }
         }
+        // 在途任务一律实际请求上游，强刷只可合并在途请求，不能读取旧缓存。
+        let flight = if let Some(flight) = flights.get(id) {
+            flight.clone()
+        } else {
+            let (sender, receiver) = watch::channel(None);
+            let cloud = self.clone();
+            let id = id.to_owned();
+            flights.insert(id.clone(), receiver.clone());
+            tokio::spawn(async move {
+                let result = cloud.fetch_download_url(&id).await;
+                let mut flights = cloud.inner.in_flight_links.lock().await;
+                let ttl = cloud.inner.link_cache_ttl;
+                if let Ok(url) = &result
+                    && !ttl.is_zero()
+                {
+                    let mut cache = cloud.inner.resolved_links.lock().await;
+                    cache.retain(|_, entry| entry.loaded_at.elapsed() < ttl);
+                    cache.insert(
+                        id.clone(),
+                        ResolvedLinkCacheEntry {
+                            url: url.clone(),
+                            loaded_at: Instant::now(),
+                        },
+                    );
+                }
+                sender.send_replace(Some(result));
+                flights.remove(&id);
+            });
+            receiver
+        };
+        drop(flights);
+        wait_for_flight(flight).await
+    }
 
+    async fn invalidate_download_url_if_matches(&self, id: &str, failed_url: &Url) {
+        let mut cache = self.inner.resolved_links.lock().await;
+        if cache.get(id).is_some_and(|entry| entry.url == *failed_url) {
+            cache.remove(id);
+        }
+    }
+
+    async fn fetch_download_url(&self, id: &str) -> Result<Url, QuarkCloudError> {
         let data: Vec<DownloadInfo> = self
             .send_api(
                 Method::POST,
@@ -781,58 +911,114 @@ impl QuarkCloud {
             .ok_or(QuarkCloudError::NotFound)?;
         let url = Url::parse(&source.download_url).map_err(|_| QuarkCloudError::Unavailable)?;
         validate_quark_url(&url)?;
-        if !self.inner.link_cache_ttl.is_zero() {
-            self.inner.resolved_links.lock().await.insert(
-                id.to_owned(),
-                ResolvedLinkCacheEntry {
-                    url: url.clone(),
-                    loaded_at: Instant::now(),
-                },
-            );
-        }
         Ok(url)
     }
 
-    async fn find_entry(&self, id: &str) -> std::result::Result<QuarkMediaEntry, QuarkCloudError> {
-        if let Some(entry) = self
-            .load_catalog(false)
-            .await?
-            .into_iter()
-            .find(|entry| entry.item.id == id)
-        {
-            return Ok(entry);
+    async fn find_entry(&self, id: &str) -> Result<(QuarkMediaEntry, u64), QuarkCloudError> {
+        let observed = self.cached_catalog().await;
+        if let Some(snapshot) = &observed {
+            if let Some(entry) = snapshot.get(id) {
+                return Ok((entry.clone(), snapshot.generation));
+            }
+            if self
+                .inner
+                .missing_ids
+                .lock()
+                .await
+                .get(id)
+                .is_some_and(|&(generation, expires)| {
+                    generation == snapshot.generation && Instant::now() < expires
+                })
+            {
+                return Err(QuarkCloudError::NotFound);
+            }
         }
-        self.load_catalog(true)
-            .await?
-            .into_iter()
-            .find(|entry| entry.item.id == id)
-            .ok_or(QuarkCloudError::NotFound)
+        let snapshot = self.refresh_catalog(observed.map(|s| s.generation)).await?;
+        if let Some(entry) = snapshot.get(id) {
+            return Ok((entry.clone(), snapshot.generation));
+        }
+        self.remember_missing_id(id, snapshot.generation).await;
+        Err(QuarkCloudError::NotFound)
     }
 
-    async fn load_catalog(
+    async fn remember_missing_id(&self, id: &str, generation: u64) {
+        // 与发布保持相同锁序，使代次核对和写入不可被新目录打断。
+        let catalog = self.inner.catalog.lock().await;
+        if catalog.as_ref().is_some_and(|s| s.generation == generation) {
+            let mut missing = self.inner.missing_ids.lock().await;
+            let now = Instant::now();
+            missing.retain(|_, (_, expires)| *expires > now);
+            missing.insert(id.to_owned(), (generation, now + MISSING_ID_TTL));
+        }
+    }
+
+    async fn load_catalog(&self) -> Result<Arc<CatalogSnapshot>, QuarkCloudError> {
+        if let Some(snapshot) = self.cached_catalog().await {
+            return Ok(snapshot);
+        }
+        self.refresh_catalog(None).await
+    }
+
+    async fn cached_catalog(&self) -> Option<Arc<CatalogSnapshot>> {
+        self.inner
+            .catalog
+            .lock()
+            .await
+            .as_ref()
+            .filter(|s| s.loaded_at.elapsed() < self.inner.cache_ttl)
+            .map(Arc::clone)
+    }
+
+    async fn refresh_catalog(
         &self,
-        force_refresh: bool,
-    ) -> std::result::Result<Vec<QuarkMediaEntry>, QuarkCloudError> {
-        if !force_refresh && let Some(entries) = self.cached_catalog().await {
-            return Ok(entries);
+        observed_generation: Option<u64>,
+    ) -> Result<Arc<CatalogSnapshot>, QuarkCloudError> {
+        let mut active = self.inner.in_flight_catalog.lock().await;
+        if let Some(snapshot) = self.inner.catalog.lock().await.as_ref()
+            && match observed_generation {
+                Some(generation) => snapshot.generation > generation,
+                None => snapshot.loaded_at.elapsed() < self.inner.cache_ttl,
+            }
+        {
+            return Ok(Arc::clone(snapshot));
         }
-        let _load_guard = self.inner.catalog_load_lock.lock().await;
-        if !force_refresh && let Some(entries) = self.cached_catalog().await {
-            return Ok(entries);
-        }
-        let entries = self.fetch_catalog().await?;
-        let mut cache = self.inner.catalog.lock().await;
-        cache.loaded_at = Some(Instant::now());
-        cache.entries = entries.clone();
-        Ok(entries)
+        let flight = active
+            .get_or_insert_with(|| {
+                let (sender, receiver) = watch::channel(None);
+                let cloud = self.clone();
+                tokio::spawn(async move {
+                    let entries = cloud.fetch_catalog().await;
+                    let mut active = cloud.inner.in_flight_catalog.lock().await;
+                    let result = match entries {
+                        Ok(entries) => Ok(cloud.publish_catalog(entries).await),
+                        Err(error) => Err(error),
+                    };
+                    sender.send_replace(Some(result));
+                    *active = None;
+                });
+                receiver
+            })
+            .clone();
+        drop(active);
+        wait_for_flight(flight).await
     }
 
-    async fn cached_catalog(&self) -> Option<Vec<QuarkMediaEntry>> {
-        let cache = self.inner.catalog.lock().await;
-        cache
-            .loaded_at
-            .is_some_and(|loaded| loaded.elapsed() < self.inner.cache_ttl)
-            .then(|| cache.entries.clone())
+    async fn publish_catalog(&self, entries: Vec<QuarkMediaEntry>) -> Arc<CatalogSnapshot> {
+        let index_by_id = entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| (entry.item.id.clone(), index))
+            .collect();
+        let mut catalog = self.inner.catalog.lock().await;
+        let snapshot = Arc::new(CatalogSnapshot {
+            generation: catalog.as_ref().map_or(1, |s| s.generation + 1),
+            loaded_at: Instant::now(),
+            entries,
+            index_by_id,
+        });
+        self.inner.missing_ids.lock().await.clear();
+        *catalog = Some(Arc::clone(&snapshot));
+        snapshot
     }
 
     async fn fetch_catalog(&self) -> std::result::Result<Vec<QuarkMediaEntry>, QuarkCloudError> {
@@ -1440,7 +1626,7 @@ async fn read_exact_bounded_bytes(response: Response, expected_len: usize) -> io
 fn bounded_media_stream(
     response: Response,
     length: u64,
-) -> impl futures_util::Stream<Item = io::Result<Vec<u8>>> {
+) -> impl futures_util::Stream<Item = io::Result<Bytes>> {
     stream::try_unfold(Some((response, length)), |state| async move {
         let Some((mut response, remaining)) = state else {
             return Ok(None);
@@ -1452,7 +1638,7 @@ fn bounded_media_stream(
             .ok_or(io::ErrorKind::UnexpectedEof)?;
         let count = remaining.min(chunk.len() as u64);
         let next = (count < remaining).then_some((response, remaining - count));
-        Ok(Some((chunk[..count as usize].to_vec(), next)))
+        Ok(Some((chunk.slice(..count as usize), next)))
     })
 }
 
@@ -1636,6 +1822,7 @@ mod tests {
         response::Response as AxumResponse,
         routing::{get, post},
     };
+    use futures_util::future::join_all;
     use reqwest::header::{CONTENT_RANGE, HeaderMap, HeaderValue, SET_COOKIE};
     use tempfile::tempdir;
 
@@ -1644,10 +1831,13 @@ mod tests {
     #[derive(Clone)]
     struct MockQuarkState {
         base_url: String,
+        catalog_requests: Arc<std::sync::Mutex<Vec<StatusCode>>>,
+        catalog_status: Arc<std::sync::Mutex<StatusCode>>,
         downloads: Arc<std::sync::Mutex<usize>>,
         media_cookie: Arc<std::sync::Mutex<String>>,
         media_range: Arc<std::sync::Mutex<String>>,
         media_ranges: Arc<std::sync::Mutex<Vec<String>>>,
+        stalled_range: Arc<std::sync::Mutex<Option<String>>>,
         responses: Arc<std::sync::Mutex<VecDeque<AxumResponse>>>,
     }
 
@@ -1670,14 +1860,18 @@ mod tests {
         assert_eq!(api_code_number(&json!("429")), 429);
     }
 
-    async fn mock_account() -> (
-        [(reqwest::header::HeaderName, &'static str); 1],
-        Json<Value>,
-    ) {
+    async fn mock_account(State(state): State<MockQuarkState>) -> AxumResponse {
+        use axum::response::IntoResponse;
+        let status = *state.catalog_status.lock().unwrap();
+        state.catalog_requests.lock().unwrap().push(status);
+        if !status.is_success() {
+            return status.into_response();
+        }
         (
             [(SET_COOKIE, "__puus=account-refreshed; Path=/; HttpOnly")],
             Json(json!({"code": 0, "data": {"nickname": "测试账号"}})),
         )
+            .into_response()
     }
 
     async fn mock_path_list() -> Json<Value> {
@@ -1734,6 +1928,9 @@ mod tests {
             .to_owned();
         *state.media_range.lock().unwrap() = range.clone();
         state.media_ranges.lock().unwrap().push(range.clone());
+        if state.stalled_range.lock().unwrap().as_ref() == Some(&range) {
+            return std::future::pending().await;
+        }
         if let Some(response) = state.responses.lock().unwrap().pop_front() {
             return response;
         }
@@ -1759,10 +1956,13 @@ mod tests {
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let state = MockQuarkState {
             base_url,
+            catalog_requests: Arc::default(),
+            catalog_status: Arc::default(),
             downloads: Arc::default(),
             media_cookie: Arc::new(std::sync::Mutex::new(String::new())),
             media_range: Arc::new(std::sync::Mutex::new(String::new())),
             media_ranges: Arc::new(std::sync::Mutex::new(Vec::new())),
+            stalled_range: Arc::default(),
             responses: Arc::default(),
         };
         let app = Router::new()
@@ -2026,6 +2226,159 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn 目录快照按索引查找且并发强刷仅扫描一次() {
+        let (mock, server) = start_mock_quark().await;
+        let directory = tempdir().unwrap();
+        let cloud = mock_cloud(&mock, &directory.path().join("cookie.txt")).await;
+        let first = cloud.load_catalog().await.unwrap();
+        assert!(Arc::ptr_eq(&first, &cloud.cached_catalog().await.unwrap()));
+        let index = first.index_by_id["video"];
+        assert!(std::ptr::eq(
+            first.get("video").unwrap(),
+            &first.entries[index]
+        ));
+        let video = cloud
+            .find_media(CloudMediaKind::Video, "video")
+            .await
+            .unwrap();
+        assert_eq!(video.as_ref(), Some(&first.entries[index].item));
+        assert_eq!(
+            cloud.find_media(CloudMediaKind::Photo, "video").await,
+            Ok(None)
+        );
+        assert_eq!(
+            cloud.find_media(CloudMediaKind::Video, "missing").await,
+            Ok(None)
+        );
+        assert_eq!(mock.catalog_requests.lock().unwrap().len(), 1);
+
+        let results =
+            join_all((0..12).map(|_| cloud.refresh_catalog(Some(first.generation)))).await;
+        let latest = cloud.refresh_catalog(Some(first.generation)).await.unwrap();
+        assert_eq!(latest.generation, first.generation + 1);
+        for result in results {
+            assert!(Arc::ptr_eq(&result.unwrap(), &latest));
+        }
+        assert_eq!(mock.catalog_requests.lock().unwrap().len(), 2);
+        assert!(cloud.inner.in_flight_catalog.lock().await.is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn 目录并发失败共享错误且负缓存只记录本代确认缺失() {
+        let (mock, server) = start_mock_quark().await;
+        let directory = tempdir().unwrap();
+        let cloud = mock_cloud(&mock, &directory.path().join("cookie.txt")).await;
+        cloud.load_catalog().await.unwrap();
+        for (status, error) in [
+            (StatusCode::BAD_GATEWAY, QuarkCloudError::Unavailable),
+            (StatusCode::TOO_MANY_REQUESTS, QuarkCloudError::RateLimited),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                QuarkCloudError::Unavailable,
+            ),
+            (StatusCode::UNAUTHORIZED, QuarkCloudError::Unauthorized),
+        ] {
+            *mock.catalog_status.lock().unwrap() = status;
+            let results = join_all((0..8).map(|_| cloud.ensure_entry("missing"))).await;
+            assert_eq!(results, vec![Err(error); 8]);
+            assert!(cloud.inner.missing_ids.lock().await.is_empty());
+        }
+        // 认证失败由现有 API 层重试一次，其他失败每轮只发一次请求。
+        assert_eq!(
+            *mock.catalog_requests.lock().unwrap(),
+            [
+                StatusCode::OK,
+                StatusCode::BAD_GATEWAY,
+                StatusCode::TOO_MANY_REQUESTS,
+                StatusCode::SERVICE_UNAVAILABLE,
+                StatusCode::UNAUTHORIZED,
+                StatusCode::UNAUTHORIZED,
+            ]
+        );
+        *mock.catalog_status.lock().unwrap() = StatusCode::OK;
+        let before = Instant::now();
+        for _ in 0..2 {
+            assert_eq!(
+                cloud.ensure_entry("missing").await,
+                Err(QuarkCloudError::NotFound)
+            );
+        }
+        assert_eq!(mock.catalog_requests.lock().unwrap().len(), 7);
+        let (generation, expires) = cloud.inner.missing_ids.lock().await["missing"];
+        assert!(expires >= before + Duration::from_secs(15));
+        assert!(expires <= Instant::now() + Duration::from_secs(15));
+        cloud
+            .inner
+            .missing_ids
+            .lock()
+            .await
+            .get_mut("missing")
+            .unwrap()
+            .1 = Instant::now();
+        assert_eq!(
+            cloud.ensure_entry("missing").await,
+            Err(QuarkCloudError::NotFound)
+        );
+        let current = cloud.cached_catalog().await.unwrap();
+        assert_eq!(current.generation, generation + 1);
+        cloud
+            .refresh_catalog(Some(current.generation))
+            .await
+            .unwrap();
+        assert!(cloud.inner.missing_ids.lock().await.is_empty());
+        cloud
+            .remember_missing_id("missing", current.generation)
+            .await;
+        assert!(cloud.inner.missing_ids.lock().await.is_empty());
+        assert_eq!(
+            cloud.ensure_entry("missing").await,
+            Err(QuarkCloudError::NotFound)
+        );
+        assert_eq!(mock.catalog_requests.lock().unwrap().len(), 10);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn 直链并发普通解析与强刷各请求一次且旧链接失效不误删新链接() {
+        let (mock, server) = start_mock_quark().await;
+        let directory = tempdir().unwrap();
+        let cloud = mock_cloud(&mock, &directory.path().join("cookie.txt")).await;
+        let mut urls = Vec::new();
+        for force in [false, true] {
+            let results =
+                join_all((0..12).map(|_| cloud.resolve_download_url("video", force))).await;
+            let cached = cloud.resolve_download_url("video", false).await.unwrap();
+            for result in results {
+                assert_eq!(result.as_ref(), Ok(&cached));
+            }
+            urls.push(cached);
+            assert_eq!(*mock.downloads.lock().unwrap(), urls.len());
+            assert!(cloud.inner.in_flight_links.lock().await.is_empty());
+        }
+        assert_ne!(urls[0], urls[1]);
+        cloud
+            .invalidate_download_url_if_matches("video", &urls[0])
+            .await;
+        assert_eq!(
+            cloud.resolve_download_url("video", false).await.unwrap(),
+            urls[1]
+        );
+        cloud
+            .invalidate_download_url_if_matches("video", &urls[1])
+            .await;
+        assert!(
+            !cloud
+                .inner
+                .resolved_links
+                .lock()
+                .await
+                .contains_key("video")
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn 递归目录与_range_代理自动使用并持久化最新_cookie() {
         let (mock, server) = start_mock_quark().await;
         let directory = tempdir().unwrap();
@@ -2190,6 +2543,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn 旧链接探测成功也不能覆盖并发强刷的新直链() {
+        let (mock, server) = start_mock_quark().await;
+        let directory = tempdir().unwrap();
+        let cloud = mock_cloud(&mock, &directory.path().join("cookie.txt")).await;
+        let (entry, _) = cloud.find_entry("video").await.unwrap();
+        let old = cloud.resolve_download_url("video", false).await.unwrap();
+        let media = huawei_mp4();
+        let (release, ready) = tokio::sync::oneshot::channel();
+        let tail = Body::from_stream(stream::once(async move {
+            ready.await.unwrap();
+            Ok::<_, io::Error>(Bytes::from(media).slice(48..))
+        }));
+        mock.responses.lock().unwrap().extend([
+            full_probe(huawei_mp4()),
+            partial_response("bytes 48-175/9437184", tail),
+        ]);
+        let (leader, waiter) = tokio::join!(
+            biased;
+            cloud.resolve_playable_size(&entry, old.clone()),
+            async {
+                let fresh = cloud.resolve_download_url("video", true).await.unwrap();
+                release.send(()).unwrap();
+                cloud.resolve_playable_size(&entry, fresh).await
+            }
+        );
+        let latest = cloud.resolve_download_url("video", false).await.unwrap();
+        assert_ne!(old, latest);
+        assert_eq!(leader, waiter);
+        assert_eq!(waiter, Ok((48, latest)));
+        assert_eq!(mock.media_ranges.lock().unwrap().len(), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn 探测链接失效只刷新一次并从头重试返回新链接() {
         let (mock, server) = start_mock_quark().await;
         let directory = tempdir().unwrap();
@@ -2207,13 +2594,21 @@ mod tests {
             full_probe(media.clone()),
             partial_response("bytes 48-175/9437184", media[48..].to_vec()),
         ]);
-        let lease = cloud.edge_lease("video", false).await.unwrap();
-        assert_eq!(lease.playable_size, 48);
-        assert_ne!(lease.url, expired);
-        assert_eq!(
-            lease.url,
-            cloud.resolve_download_url("video", false).await.unwrap()
-        );
+        cloud.ensure_entry("video").await.unwrap();
+        let leases = tokio::time::timeout(
+            Duration::from_secs(5),
+            join_all((0..12).map(|_| cloud.edge_lease("video", false))),
+        )
+        .await
+        .expect("探测刷新直链不应发生重入死锁");
+        let latest = cloud.resolve_download_url("video", false).await.unwrap();
+        assert_ne!(latest, expired);
+        for lease in leases {
+            let lease = lease.unwrap();
+            assert_eq!(lease.playable_size, 48);
+            assert_eq!(lease.url, latest);
+        }
+        assert!(cloud.inner.in_flight_probes.lock().await.is_empty());
         assert_eq!(*mock.downloads.lock().unwrap(), 2);
         assert_eq!(
             *mock.media_ranges.lock().unwrap(),
@@ -2420,11 +2815,74 @@ mod tests {
         let CloudContentResponse::Streamed { mut stream, .. } = content else {
             panic!("应按实际长度转发")
         };
-        assert_eq!(stream.next().await.unwrap().unwrap(), b"23");
+        assert_eq!(&stream.next().await.unwrap().unwrap()[..], b"23");
         assert_eq!(
             stream.next().await.unwrap().unwrap_err().kind(),
             io::ErrorKind::UnexpectedEof
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn 全局分片预算覆盖乱序缓冲并在断连取消和失败后归还() {
+        let (mock, server) = start_mock_quark().await;
+        let directory = tempdir().unwrap();
+        let cloud = mock_cloud(&mock, &directory.path().join("cookie.txt")).await;
+        cloud.resolve_download_url("video", false).await.unwrap();
+        let budget = &cloud.inner.chunk_semaphore;
+        assert_eq!(budget.available_permits(), 12);
+        let open = |end| {
+            let CloudContentResponse::Streamed { stream, .. } = cloud.parallel_content_response(
+                "video",
+                SanitizedRange::Partial { start: 0, end },
+                9 * 1024 * 1024,
+                None,
+            ) else {
+                panic!("应返回并发分片流")
+            };
+            stream
+        };
+        // 六路首片阻塞，后片只有一个字节，先下载完成也不能提前归还许可。
+        *mock.stalled_range.lock().unwrap() = Some("bytes=0-4194303".into());
+        let mut slow = (0..6)
+            .map(|_| open(PARALLEL_STREAM_CHUNK_BYTES))
+            .collect::<Vec<_>>();
+        let mut queued = open(3);
+        let blocked = async {
+            let stalled = join_all(slow.iter_mut().map(|stream| async move {
+                stream.next().await;
+                panic!("首片阻塞时不能交付后片");
+            }));
+            tokio::select! {
+                biased;
+                _ = stalled => unreachable!(),
+                _ = queued.next() => panic!("第十三片不能越过预算"),
+            }
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), blocked)
+                .await
+                .is_err()
+        );
+        assert_eq!(mock.media_ranges.lock().unwrap().len(), 12);
+        assert_eq!(budget.available_permits(), 0);
+        drop(slow.pop());
+        let chunk = tokio::time::timeout(Duration::from_secs(3), queued.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(&chunk[..], b"0123");
+        assert_eq!(budget.available_permits(), 2);
+        drop(slow);
+        assert_eq!(budget.available_permits(), 12);
+
+        mock.responses
+            .lock()
+            .unwrap()
+            .push_back(partial_response("bytes 1-4/9437184", "1234"));
+        assert!(open(3).next().await.unwrap().is_err());
+        assert_eq!(budget.available_permits(), 12);
         server.abort();
     }
 
@@ -2472,9 +2930,8 @@ mod tests {
         let (mock, server) = start_mock_quark().await;
         let directory = tempdir().unwrap();
         let cloud = mock_cloud(&mock, &directory.path().join("cookie.txt")).await;
-        *cloud.inner.catalog.lock().await = CatalogCache {
-            loaded_at: Some(Instant::now()),
-            entries: vec![QuarkMediaEntry {
+        cloud
+            .publish_catalog(vec![QuarkMediaEntry {
                 item: CloudMediaItem {
                     id: "video".to_owned(),
                     file_name: "VID_20261219_164417.mp4".to_owned(),
@@ -2483,8 +2940,8 @@ mod tests {
                     kind: CloudMediaKind::Video,
                 },
                 thumbnail_source: None,
-            }],
-        };
+            }])
+            .await;
         mock.responses
             .lock()
             .unwrap()

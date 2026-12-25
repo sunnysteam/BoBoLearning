@@ -13,15 +13,14 @@ class PlaybackSnapshot {
     this.errorMessage,
   });
 
-  const PlaybackSnapshot.loading()
+  const PlaybackSnapshot.loading({this.errorMessage})
     : isInitialized = false,
       isPlaying = false,
       isBuffering = false,
       isCompleted = false,
       position = Duration.zero,
       duration = Duration.zero,
-      size = Size.zero,
-      errorMessage = null;
+      size = Size.zero;
 
   final bool isInitialized;
   final bool isPlaying;

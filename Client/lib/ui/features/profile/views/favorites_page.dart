@@ -4,10 +4,12 @@ import 'package:bobo_learning/domain/models/favorite_item.dart';
 import 'package:bobo_learning/ui/core/app_theme.dart';
 import 'package:bobo_learning/ui/features/cloud/services/cloud_video_item.dart';
 import 'package:bobo_learning/ui/features/cloud/views/photo_viewer_page.dart';
+import 'package:bobo_learning/ui/features/comments/widgets/comments_scope.dart';
 import 'package:bobo_learning/ui/features/player/view_models/player_view_model.dart';
 import 'package:bobo_learning/ui/features/player/views/player_page.dart';
 import 'package:bobo_learning/ui/features/profile/views/profile_scaffold.dart';
 import 'package:bobo_learning/ui/features/profile/widgets/favorites_scope.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 /// 三类收藏共享账号数据，打开时重新解析媒体，复用原有直连和播放流程。
@@ -74,10 +76,8 @@ class _FavoritesPageState extends State<FavoritesPage> {
       Widget page;
       if (category == FavoriteCategory.earlyLearning) {
         final catalog = await scope.videoRepository.fetchVideos();
-        final items = refs
-            .map((ref) => catalog.where((video) => video.id == ref.mediaId).firstOrNull)
-            .nonNulls
-            .toList();
+        final byId = {for (final video in catalog) video.id: video};
+        final items = refs.map((ref) => byId[ref.mediaId]).nonNulls.toList(growable: false);
         final index = items.indexWhere((item) => item.id == selected.ref.mediaId);
         if (index < 0) throw const _MissingFavorite();
         page = PlayerPage(
@@ -92,18 +92,33 @@ class _FavoritesPageState extends State<FavoritesPage> {
             ? CloudMediaKind.video
             : CloudMediaKind.photo;
         final catalog = await scope.cloudRepository.fetchMedia(kind);
+        final byKey = {for (final item in catalog) (item.source, item.id): item};
         final items = refs
-            .map(
-              (ref) => catalog
-                  .where((item) => item.id == ref.mediaId && item.source == ref.source)
-                  .firstOrNull,
-            )
+            .map((ref) => byKey[(ref.source, ref.mediaId)])
             .nonNulls
-            .toList();
+            .toList(growable: false);
         final index = items.indexWhere(
           (item) => item.id == selected.ref.mediaId && item.source == selected.ref.source,
         );
         if (index < 0) throw const _MissingFavorite();
+        if (kind == CloudMediaKind.video && mounted) {
+          final comments = CommentsScope.maybeOf(context);
+          if (comments != null) {
+            for (final cloudItem in items) {
+              if (cloudItem.commentCount > 0) {
+                comments
+                    .thread(
+                      FavoriteRef(
+                        category: FavoriteCategory.cloudVideo,
+                        source: cloudItem.source,
+                        mediaId: cloudItem.id,
+                      ),
+                    )
+                    .seedCount(cloudItem.commentCount);
+              }
+            }
+          }
+        }
         page = kind == CloudMediaKind.photo
             ? PhotoViewerPage(items: items, initialIndex: index)
             : PlayerPage(
@@ -329,6 +344,9 @@ class _FavoritesPageState extends State<FavoritesPage> {
                     Image.network(
                       item.coverUri.toString(),
                       headers: scope.headersProvider(),
+                      cacheWidth: kIsWeb
+                          ? null
+                          : (280 * MediaQuery.devicePixelRatioOf(context)).round().clamp(160, 1200),
                       fit: BoxFit.cover,
                       errorBuilder: (_, _, _) => const SizedBox.shrink(),
                     ),

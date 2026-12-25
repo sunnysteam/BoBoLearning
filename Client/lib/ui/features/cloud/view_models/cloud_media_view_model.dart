@@ -1,6 +1,8 @@
 import 'package:bobo_learning/data/services/cloud_media_api_service.dart';
 import 'package:bobo_learning/domain/models/cloud_media_item.dart';
+import 'package:bobo_learning/domain/models/video_item.dart';
 import 'package:bobo_learning/domain/repositories/cloud_media_repository.dart';
+import 'package:bobo_learning/ui/features/cloud/services/cloud_video_item.dart';
 import 'package:flutter/foundation.dart';
 
 enum CloudMediaLoadState { initial, loading, ready, empty, error }
@@ -14,6 +16,7 @@ class CloudMediaViewModel extends ChangeNotifier {
 
   CloudMediaLoadState _state = CloudMediaLoadState.initial;
   List<CloudMediaItem> _items = const [];
+  List<VideoItem> _videoItems = const [];
   String? _errorMessage;
   String? _transientMessage;
   bool _isRefreshing = false;
@@ -21,6 +24,7 @@ class CloudMediaViewModel extends ChangeNotifier {
 
   CloudMediaLoadState get state => _state;
   List<CloudMediaItem> get items => _items;
+  List<VideoItem> get videoItems => _videoItems;
   String? get errorMessage => _errorMessage;
   String? get transientMessage => _transientMessage;
   bool get isRefreshing => _isRefreshing;
@@ -59,7 +63,11 @@ class CloudMediaViewModel extends ChangeNotifier {
 
   Future<void> _load({required bool silent}) async {
     try {
-      _items = List.unmodifiable(await repository.fetchMedia(kind));
+      final fetched = List<CloudMediaItem>.unmodifiable(await repository.fetchMedia(kind));
+      _items = fetched;
+      _videoItems = kind == CloudMediaKind.video
+          ? List<VideoItem>.unmodifiable(fetched.map(createCloudVideoItem))
+          : const [];
       _errorMessage = null;
       _state = _items.isEmpty ? CloudMediaLoadState.empty : CloudMediaLoadState.ready;
     } on CloudMediaApiException catch (error) {

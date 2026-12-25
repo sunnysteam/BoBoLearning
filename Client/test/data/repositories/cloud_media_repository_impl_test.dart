@@ -95,7 +95,7 @@ void main() {
     expect(lease.httpHeaders, isNot(contains('Authorization')));
   });
 
-  test('旧服务缺少可播放长度时使用列表文件长度', () async {
+  test('直连租约缺少可播放长度时拒绝直连，避免绕过华为尾部裁剪', () async {
     final client = MockClient(
       (_) async => http.Response(
         '{"url":"https://download.quark.cn/video.mp4","cookie":"__puus=temporary"}',
@@ -119,9 +119,10 @@ void main() {
       androidDirectLeaseUri: Uri.parse('https://example.test/server/lease'),
     );
 
-    final lease = await repository.fetchAndroidDirectLease(item);
-
-    expect(lease.playableSizeBytes, 30);
+    await expectLater(
+      () => repository.fetchAndroidDirectLease(item),
+      throwsA(isA<CloudMediaApiException>()),
+    );
   });
 
   test('旧服务未返回直连地址时安全回退到代理地址', () async {
