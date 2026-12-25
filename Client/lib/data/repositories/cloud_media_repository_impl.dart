@@ -4,7 +4,8 @@ import 'package:bobo_learning/domain/models/cloud_media_item.dart';
 import 'package:bobo_learning/domain/repositories/cloud_media_repository.dart';
 
 /// 夸克网盘内容仓储默认实现。
-class CloudMediaRepositoryImpl implements CloudMediaRepository, CloudDirectLeaseRepository {
+class CloudMediaRepositoryImpl
+    implements CloudConditionalMediaRepository, CloudDirectLeaseRepository {
   const CloudMediaRepositoryImpl({
     required this.apiService,
     required this.config,
@@ -17,7 +18,23 @@ class CloudMediaRepositoryImpl implements CloudMediaRepository, CloudDirectLease
 
   @override
   Future<List<CloudMediaItem>> fetchMedia(CloudMediaKind kind) async {
-    final models = await apiService.fetchMedia(kind);
+    final result = await fetchMediaConditional(kind);
+    if (result.notModified || result.items == null) {
+      throw const CloudMediaApiException('云端内容列表返回了意外的 304 响应');
+    }
+    return result.items!;
+  }
+
+  @override
+  Future<CloudMediaFetchResult> fetchMediaConditional(
+    CloudMediaKind kind, {
+    String? ifNoneMatch,
+  }) async {
+    final response = await apiService.fetchMediaConditional(kind, ifNoneMatch: ifNoneMatch);
+    if (response.notModified) {
+      return CloudMediaFetchResult.notModified(etag: response.etag);
+    }
+    final models = response.items ?? const [];
     final httpHeaders = Map<String, String>.unmodifiable(httpHeadersProvider());
     final items = models
         .where((model) => model.kind == kind)
@@ -44,11 +61,10 @@ class CloudMediaRepositoryImpl implements CloudMediaRepository, CloudDirectLease
           ),
         )
         .toList(growable: true);
-    items.sort((left, right) {
-      final normalized = right.fileName.toLowerCase().compareTo(left.fileName.toLowerCase());
-      return normalized != 0 ? normalized : right.fileName.compareTo(left.fileName);
-    });
-    return List.unmodifiable(items);
+    if (!_isSortedDescending(items)) {
+      items.sort(_compareCloudMediaItems);
+    }
+    return CloudMediaFetchResult.modified(items: List.unmodifiable(items), etag: response.etag);
   }
 
   @override
@@ -75,3 +91,17 @@ class CloudMediaRepositoryImpl implements CloudMediaRepository, CloudDirectLease
 }
 
 Map<String, String> _emptyHeaders() => const {};
+
+int _compareCloudMediaItems(CloudMediaItem left, CloudMediaItem right) {
+  final normalized = right.fileName.toLowerCase().compareTo(left.fileName.toLowerCase());
+  return normalized != 0 ? normalized : right.fileName.compareTo(left.fileName);
+}
+
+bool _isSortedDescending(List<CloudMediaItem> items) {
+  for (var index = 1; index < items.length; index += 1) {
+    if (_compareCloudMediaItems(items[index - 1], items[index]) > 0) {
+      return false;
+    }
+  }
+  return true;
+}

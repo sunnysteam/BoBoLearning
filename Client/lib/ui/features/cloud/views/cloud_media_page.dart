@@ -129,8 +129,11 @@ class _CloudMediaPageState extends State<_CloudMediaPage> {
         ? widget.viewModel.videoItems
         : cloudItems.map(createCloudVideoItem).toList(growable: false);
     final comments = CommentsScope.maybeOf(context);
-    if (comments != null) {
-      for (final cloudItem in cloudItems) {
+    if (comments != null && cloudItems.isNotEmpty) {
+      final start = (index - 2).clamp(0, cloudItems.length - 1);
+      final end = (index + 2).clamp(0, cloudItems.length - 1);
+      for (var itemIndex = start; itemIndex <= end; itemIndex += 1) {
+        final cloudItem = cloudItems[itemIndex];
         if (cloudItem.commentCount > 0) {
           comments
               .thread(

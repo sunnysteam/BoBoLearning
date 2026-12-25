@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:http/http.dart' as http;
 
 typedef AccessTokenProvider = String? Function();
+typedef SessionEpochProvider = int Function();
 typedef UnauthorizedCallback = FutureOr<void> Function();
 
 /// 为普通 API 请求附加登录会话，并在会话失效时通知应用回到登录页。
@@ -11,23 +12,37 @@ class AuthenticatedHttpClient extends http.BaseClient {
     required http.Client inner,
     required AccessTokenProvider accessTokenProvider,
     required UnauthorizedCallback onUnauthorized,
-  }) : this._(inner, accessTokenProvider, onUnauthorized);
+    SessionEpochProvider? sessionEpochProvider,
+  }) : this._(inner, accessTokenProvider, onUnauthorized, sessionEpochProvider);
 
-  AuthenticatedHttpClient._(this._inner, this._accessTokenProvider, this._onUnauthorized);
+  AuthenticatedHttpClient._(
+    this._inner,
+    this._accessTokenProvider,
+    this._onUnauthorized,
+    this._sessionEpochProvider,
+  );
 
   final http.Client _inner;
   final AccessTokenProvider _accessTokenProvider;
   final UnauthorizedCallback _onUnauthorized;
+  final SessionEpochProvider? _sessionEpochProvider;
 
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
-    final token = _accessTokenProvider();
-    if (token != null && token.isNotEmpty && !request.headers.containsKey('Authorization')) {
-      request.headers['Authorization'] = 'Bearer $token';
+    final sentEpoch = _sessionEpochProvider?.call();
+    final sentToken = _accessTokenProvider();
+    if (sentToken != null && sentToken.isNotEmpty && !request.headers.containsKey('Authorization')) {
+      request.headers['Authorization'] = 'Bearer $sentToken';
     }
     final response = await _inner.send(request);
     if (response.statusCode == 401) {
-      await _onUnauthorized();
+      final currentEpoch = _sessionEpochProvider?.call();
+      final currentToken = _accessTokenProvider();
+      final sameEpoch = sentEpoch == null || currentEpoch == sentEpoch;
+      final sameToken = currentToken == sentToken;
+      if (sameEpoch && sameToken) {
+        await _onUnauthorized();
+      }
     }
     return response;
   }

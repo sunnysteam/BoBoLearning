@@ -2,7 +2,7 @@ use crate::cloud::CloudMediaKind;
 
 /// 现有 Web 和 Android 客户端会再次按 fileName 倒序排列。
 /// 只为列表生成与手机相机同格式的名称，网盘目录和收藏仍使用原名。
-pub(super) fn display_name(kind: CloudMediaKind, original: &str) -> String {
+pub(crate) fn display_name(kind: CloudMediaKind, original: &str) -> String {
     camera_name(kind, original).unwrap_or_else(|| original.to_owned())
 }
 

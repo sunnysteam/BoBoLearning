@@ -21,6 +21,11 @@ class CloudMediaViewModel extends ChangeNotifier {
   String? _transientMessage;
   bool _isRefreshing = false;
   bool _disposed = false;
+  int? _accountId;
+  int _sessionGeneration = 0;
+  int _requestSequence = 0;
+  String? _etag;
+  bool _hasSnapshot = false;
 
   CloudMediaLoadState get state => _state;
   List<CloudMediaItem> get items => _items;
@@ -28,9 +33,35 @@ class CloudMediaViewModel extends ChangeNotifier {
   String? get errorMessage => _errorMessage;
   String? get transientMessage => _transientMessage;
   bool get isRefreshing => _isRefreshing;
+  @visibleForTesting
+  String? get etag => _etag;
+
+  /// 绑定当前登录账号；账号变化或登出时清空列表与 ETag，并使在途请求全部失效。
+  void setAccount(int? accountId) {
+    if (_accountId == accountId) {
+      return;
+    }
+    _accountId = accountId;
+    reset();
+  }
+
+  /// 重置云端媒体列表、ETag 及刷新状态，隔离跨账号异步回写。
+  void reset() {
+    _sessionGeneration += 1;
+    _requestSequence += 1;
+    _items = const [];
+    _videoItems = const [];
+    _etag = null;
+    _hasSnapshot = false;
+    _errorMessage = null;
+    _transientMessage = null;
+    _isRefreshing = false;
+    _state = CloudMediaLoadState.initial;
+    _notify();
+  }
 
   Future<void> loadInitial() async {
-    if (_state != CloudMediaLoadState.initial) {
+    if (_state != CloudMediaLoadState.initial || _isRefreshing) {
       return;
     }
     _state = CloudMediaLoadState.loading;
@@ -39,7 +70,7 @@ class CloudMediaViewModel extends ChangeNotifier {
   }
 
   Future<void> retry() async {
-    if (_state == CloudMediaLoadState.loading) {
+    if (_isRefreshing || _state == CloudMediaLoadState.loading) {
       return;
     }
     _state = CloudMediaLoadState.loading;
@@ -61,25 +92,81 @@ class CloudMediaViewModel extends ChangeNotifier {
     _transientMessage = null;
   }
 
+  bool _isStaleRequest(int generation, int sequence) =>
+      _disposed || generation != _sessionGeneration || sequence != _requestSequence;
+
   Future<void> _load({required bool silent}) async {
+    final generation = _sessionGeneration;
+    final sequence = ++_requestSequence;
     try {
-      final fetched = List<CloudMediaItem>.unmodifiable(await repository.fetchMedia(kind));
-      _items = fetched;
-      _videoItems = kind == CloudMediaKind.video
-          ? List<VideoItem>.unmodifiable(fetched.map(createCloudVideoItem))
-          : const [];
-      _errorMessage = null;
-      _state = _items.isEmpty ? CloudMediaLoadState.empty : CloudMediaLoadState.ready;
+      final conditionalRepository = repository is CloudConditionalMediaRepository
+          ? repository as CloudConditionalMediaRepository
+          : null;
+      if (conditionalRepository != null) {
+        final requestEtag = _hasSnapshot && _etag != null && _etag!.isNotEmpty ? _etag : null;
+        var result = await conditionalRepository.fetchMediaConditional(
+          kind,
+          ifNoneMatch: requestEtag,
+        );
+        if (_isStaleRequest(generation, sequence)) {
+          return;
+        }
+        if (result.notModified) {
+          if (_hasSnapshot) {
+            _etag = result.etag ?? _etag;
+            _errorMessage = null;
+            _state = _items.isEmpty ? CloudMediaLoadState.empty : CloudMediaLoadState.ready;
+            return;
+          }
+          result = await conditionalRepository.fetchMediaConditional(kind);
+          if (_isStaleRequest(generation, sequence)) {
+            return;
+          }
+          if (result.notModified || result.items == null) {
+            throw const CloudMediaApiException('云端内容列表返回了意外的 304 响应');
+          }
+        }
+        _applyFetched(result.items ?? const [], etag: result.etag);
+      } else {
+        final fetched = await repository.fetchMedia(kind);
+        if (_isStaleRequest(generation, sequence)) {
+          return;
+        }
+        _applyFetched(fetched, etag: null);
+      }
     } on CloudMediaApiException catch (error) {
+      if (_isStaleRequest(generation, sequence)) {
+        return;
+      }
       _handleError(error.message, silent: silent);
     } on FormatException catch (error) {
+      if (_isStaleRequest(generation, sequence)) {
+        return;
+      }
       _handleError('云端地址格式不正确：${error.message}', silent: silent);
     } on Object {
+      if (_isStaleRequest(generation, sequence)) {
+        return;
+      }
       _handleError('暂时拿不到云端内容，请稍后再试', silent: silent);
     } finally {
-      _isRefreshing = false;
-      _notify();
+      if (!_isStaleRequest(generation, sequence)) {
+        _isRefreshing = false;
+        _notify();
+      }
     }
+  }
+
+  void _applyFetched(List<CloudMediaItem> fetched, {required String? etag}) {
+    final immutableItems = List<CloudMediaItem>.unmodifiable(fetched);
+    _items = immutableItems;
+    _videoItems = kind == CloudMediaKind.video
+        ? List<VideoItem>.unmodifiable(immutableItems.map(createCloudVideoItem))
+        : const [];
+    _hasSnapshot = true;
+    _etag = etag;
+    _errorMessage = null;
+    _state = _items.isEmpty ? CloudMediaLoadState.empty : CloudMediaLoadState.ready;
   }
 
   void _handleError(String message, {required bool silent}) {

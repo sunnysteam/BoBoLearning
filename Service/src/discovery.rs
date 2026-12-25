@@ -87,7 +87,12 @@ impl Catalog {
 /// 对目录快照提供线程安全的原子替换。
 #[derive(Clone)]
 pub struct CatalogStore {
-    current: Arc<RwLock<Arc<Catalog>>>,
+    current: Arc<RwLock<CatalogSnapshot>>,
+}
+
+struct CatalogSnapshot {
+    generation: u64,
+    catalog: Arc<Catalog>,
 }
 
 /// 封装媒体根目录与自动封面解析器，供启动扫描和运行时刷新复用。
@@ -142,17 +147,23 @@ impl MediaScanner {
 impl CatalogStore {
     pub fn new(catalog: Catalog) -> Self {
         Self {
-            current: Arc::new(RwLock::new(Arc::new(catalog))),
+            current: Arc::new(RwLock::new(CatalogSnapshot {
+                generation: 0,
+                catalog: Arc::new(catalog),
+            })),
         }
     }
 
     pub async fn snapshot(&self) -> Arc<Catalog> {
         let current = self.current.read().await;
-        Arc::clone(&current)
+        Arc::clone(&current.catalog)
     }
 
-    pub async fn replace(&self, catalog: Catalog) {
-        *self.current.write().await = Arc::new(catalog);
+    pub async fn replace(&self, catalog: Catalog) -> (u64, Arc<Catalog>) {
+        let mut current = self.current.write().await;
+        current.generation += 1;
+        current.catalog = Arc::new(catalog);
+        (current.generation, Arc::clone(&current.catalog))
     }
 }
 
@@ -448,8 +459,7 @@ pub(crate) fn parse_published_asset(root: &Path, manifest_path: &Path) -> Result
         .any(|entry| {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            name.starts_with("seg_")
-                && name.ends_with(".m4s")
+            crate::hls::is_media_segment_name(&name)
                 && crate::asset_layout::ensure_contained(root, &entry.path()).is_ok()
                 && is_readable_nonempty_file(&entry.path())
         });
@@ -492,10 +502,8 @@ pub async fn refresh_catalog(
     store: CatalogStore,
     scan_guard: Arc<Mutex<()>>,
     trigger: &'static str,
-) {
-    let Ok(_guard) = scan_guard.try_lock() else {
-        return;
-    };
+) -> Option<(u64, Arc<Catalog>)> {
+    let _guard = scan_guard.try_lock().ok()?;
 
     let scan_worker = scanner.clone();
     let scan_result = tokio::task::spawn_blocking(move || scan_worker.scan()).await;
@@ -505,17 +513,20 @@ pub async fn refresh_catalog(
                 warn!("{message}");
             }
             let count = report.catalog.len();
-            store.replace(report.catalog).await;
+            let snapshot = store.replace(report.catalog).await;
             for message in scanner.cleanup_unused_covers(&report.active_generated_covers) {
                 warn!("{message}");
             }
             info!("媒体目录刷新完成：触发方式={trigger}，可用视频={count}");
+            Some(snapshot)
         }
         Ok(Err(error)) => {
             error!("媒体目录刷新失败，继续使用上一份目录：{error:#}");
+            None
         }
         Err(error) => {
             error!("媒体目录扫描任务异常结束，继续使用上一份目录：{error}");
+            None
         }
     }
 }
@@ -787,6 +798,47 @@ mod tests {
         let report = scan_media(root.path()).expect("扫描应成功");
 
         assert_eq!(report.catalog.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn 仅成功扫描返回本轮目录且拒绝非法分片名() {
+        let root = tempdir().unwrap();
+        let media = root.path().join("media");
+        let hls = root.path().join("hls");
+        let cache = root.path().join("covers");
+        fs::create_dir_all(&cache).unwrap();
+        let dir = crate::hls_migration::tests::create_legacy(&hls, "课程/颜色.mp4");
+        let scanner = MediaScanner::new(
+            media.clone(),
+            hls,
+            CoverResolver::new(
+                cache,
+                root.path().join("cover.png"),
+                Arc::new(FakeCoverGenerator {
+                    calls: Arc::default(),
+                    should_fail: false,
+                }),
+            ),
+        );
+        let store = CatalogStore::new(Catalog::default());
+        let guard = Arc::new(Mutex::new(()));
+        let refresh = || refresh_catalog(scanner.clone(), store.clone(), guard.clone(), "测试");
+        fs::create_dir(&media).unwrap();
+        let (generation, scanned) = refresh().await.unwrap();
+        assert_eq!(generation, 1);
+        assert_eq!(scanned.len(), 1);
+        assert!(Arc::ptr_eq(&scanned, &store.snapshot().await));
+        let lock = guard.lock().await;
+        assert!(refresh().await.is_none());
+        drop(lock);
+        fs::remove_dir(&media).unwrap();
+        assert!(refresh().await.is_none());
+        assert!(Arc::ptr_eq(&scanned, &store.snapshot().await));
+        fs::create_dir(&media).unwrap();
+        fs::rename(dir.join("seg_00000.m4s"), dir.join("seg_12abc.m4s")).unwrap();
+        let (generation, empty) = refresh().await.unwrap();
+        assert_eq!(generation, 2);
+        assert_eq!(empty.len(), 0);
     }
 
     #[test]

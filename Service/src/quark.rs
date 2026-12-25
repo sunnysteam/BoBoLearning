@@ -2,7 +2,10 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     env, fmt, fs, io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -13,7 +16,7 @@ use reqwest::{
     Client, Method, Response, StatusCode, Url,
     header::{
         ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue,
-        RANGE, REFERER, SET_COOKIE, USER_AGENT,
+        IF_MODIFIED_SINCE, IF_NONE_MATCH, RANGE, REFERER, SET_COOKIE, USER_AGENT,
     },
 };
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
@@ -21,7 +24,11 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, Semaphore, watch};
 
 use crate::{
-    cloud::{CloudContentResponse, CloudMediaItem, CloudMediaKind},
+    api::cloud_filename,
+    cloud::{
+        CloudContentResponse, CloudMediaItem, CloudMediaKind, ConditionalHeaders,
+        PreparedCloudMediaEntry,
+    },
     edge::EdgeRelay,
 };
 
@@ -81,6 +88,7 @@ pub struct QuarkCloud {
 }
 
 struct QuarkCloudInner {
+    etag_boot_nonce: String,
     api_client: Client,
     media_client: Client,
     api_base_url: Url,
@@ -130,8 +138,12 @@ async fn wait_for_flight<T: Clone>(mut flight: Flight<T>) -> Result<T, QuarkClou
         .ok_or(QuarkCloudError::Unavailable)?
 }
 
-struct CatalogSnapshot {
-    generation: u64,
+pub(crate) struct CatalogSnapshot {
+    pub generation: u64,
+    pub videos: Vec<PreparedCloudMediaEntry>,
+    pub photos: Vec<PreparedCloudMediaEntry>,
+    // 刷新批次独立于业务代次，缩略图换签时仍能合并强刷并隔离负缓存。
+    revision: u64,
     loaded_at: Instant,
     entries: Vec<QuarkMediaEntry>,
     index_by_id: HashMap<String, usize>,
@@ -170,8 +182,16 @@ struct ByteRange {
 
 #[derive(Clone)]
 struct CookieStore {
+    inner: Arc<CookieStoreInner>,
+}
+
+struct CookieStoreInner {
     path: PathBuf,
-    values: Arc<Mutex<BTreeMap<String, String>>>,
+    values: Mutex<BTreeMap<String, String>>,
+    version: AtomicU64,
+    persisted_version: AtomicU64,
+    persist_lock: Mutex<()>,
+    temp_seq: AtomicU64,
 }
 
 #[derive(Deserialize)]
@@ -236,10 +256,7 @@ impl QuarkCloud {
     pub(crate) async fn with_cached_items_for_tests(items: Vec<CloudMediaItem>) -> Self {
         let cloud = Self::build(
             "/test".into(),
-            CookieStore {
-                path: PathBuf::new(),
-                values: Arc::new(Mutex::new(BTreeMap::new())),
-            },
+            CookieStore::new(PathBuf::new(), BTreeMap::new()),
             Url::parse("http://127.0.0.1:1/").unwrap(),
             Url::parse("http://127.0.0.1:1/account").unwrap(),
             Duration::from_secs(3600),
@@ -317,6 +334,7 @@ impl QuarkCloud {
             .context("无法初始化夸克网盘媒体客户端")?;
         Ok(Self {
             inner: Arc::new(QuarkCloudInner {
+                etag_boot_nonce: format!("{:016x}", rand::random::<u64>()),
                 api_client,
                 media_client,
                 api_base_url,
@@ -343,7 +361,13 @@ impl QuarkCloud {
         &self.inner.root_path
     }
 
-    /// 保留递归目录的原名和顺序，展示名排序由列表接口统一处理。
+    pub(crate) async fn catalog_snapshot(
+        &self,
+    ) -> Result<(&str, Arc<CatalogSnapshot>), QuarkCloudError> {
+        Ok((&self.inner.etag_boot_nonce, self.load_catalog().await?))
+    }
+
+    #[cfg(test)]
     pub async fn list_media(
         &self,
         kind: CloudMediaKind,
@@ -463,8 +487,9 @@ impl QuarkCloud {
         &self,
         id: &str,
         method: Method,
+        conditional: ConditionalHeaders<'_>,
     ) -> std::result::Result<Response, QuarkCloudError> {
-        let (mut entry, generation) = self.find_entry(id).await?;
+        let (mut entry, revision) = self.find_entry(id).await?;
         let upstream_method = if method == Method::HEAD {
             Method::GET
         } else {
@@ -479,12 +504,23 @@ impl QuarkCloud {
                 None => return Err(QuarkCloudError::NotFound),
             };
             let response = self
-                .send_media_request(upstream_method.clone(), source.clone(), None)
+                .send_media_request_with_headers(
+                    upstream_method.clone(),
+                    source.clone(),
+                    None,
+                    conditional,
+                )
                 .await?;
-            if attempt == 0 && is_stale_media_status(response.status()) {
+            if response.status() == StatusCode::NOT_MODIFIED {
+                return Ok(response);
+            }
+            if is_stale_media_status(response.status()) {
+                if attempt != 0 {
+                    return Err(QuarkCloudError::Unauthorized);
+                }
                 self.invalidate_download_url_if_matches(id, &source).await;
                 entry = self
-                    .refresh_catalog(Some(generation))
+                    .refresh_catalog(Some(revision))
                     .await?
                     .get(id)
                     .cloned()
@@ -816,6 +852,17 @@ impl QuarkCloud {
         url: Url,
         range: Option<&str>,
     ) -> std::result::Result<Response, QuarkCloudError> {
+        self.send_media_request_with_headers(method, url, range, ConditionalHeaders::default())
+            .await
+    }
+
+    async fn send_media_request_with_headers(
+        &self,
+        method: Method,
+        url: Url,
+        range: Option<&str>,
+        conditional: ConditionalHeaders<'_>,
+    ) -> Result<Response, QuarkCloudError> {
         validate_quark_url(&url)?;
         let cookie = self.inner.cookie_store.header().await;
         let mut request = self
@@ -825,6 +872,12 @@ impl QuarkCloud {
             .header(COOKIE, cookie)
             .header(REFERER, REFERER_VALUE)
             .header(USER_AGENT, USER_AGENT_VALUE);
+        if let Some(value) = conditional.if_none_match {
+            request = request.header(IF_NONE_MATCH, value);
+        }
+        if let Some(value) = conditional.if_modified_since {
+            request = request.header(IF_MODIFIED_SINCE, value);
+        }
         if let Some(value) = range {
             request = request.header(RANGE, value);
         }
@@ -918,7 +971,7 @@ impl QuarkCloud {
         let observed = self.cached_catalog().await;
         if let Some(snapshot) = &observed {
             if let Some(entry) = snapshot.get(id) {
-                return Ok((entry.clone(), snapshot.generation));
+                return Ok((entry.clone(), snapshot.revision));
             }
             if self
                 .inner
@@ -926,29 +979,29 @@ impl QuarkCloud {
                 .lock()
                 .await
                 .get(id)
-                .is_some_and(|&(generation, expires)| {
-                    generation == snapshot.generation && Instant::now() < expires
+                .is_some_and(|&(revision, expires)| {
+                    revision == snapshot.revision && Instant::now() < expires
                 })
             {
                 return Err(QuarkCloudError::NotFound);
             }
         }
-        let snapshot = self.refresh_catalog(observed.map(|s| s.generation)).await?;
+        let snapshot = self.refresh_catalog(observed.map(|s| s.revision)).await?;
         if let Some(entry) = snapshot.get(id) {
-            return Ok((entry.clone(), snapshot.generation));
+            return Ok((entry.clone(), snapshot.revision));
         }
-        self.remember_missing_id(id, snapshot.generation).await;
+        self.remember_missing_id(id, snapshot.revision).await;
         Err(QuarkCloudError::NotFound)
     }
 
-    async fn remember_missing_id(&self, id: &str, generation: u64) {
+    async fn remember_missing_id(&self, id: &str, revision: u64) {
         // 与发布保持相同锁序，使代次核对和写入不可被新目录打断。
         let catalog = self.inner.catalog.lock().await;
-        if catalog.as_ref().is_some_and(|s| s.generation == generation) {
+        if catalog.as_ref().is_some_and(|s| s.revision == revision) {
             let mut missing = self.inner.missing_ids.lock().await;
             let now = Instant::now();
             missing.retain(|_, (_, expires)| *expires > now);
-            missing.insert(id.to_owned(), (generation, now + MISSING_ID_TTL));
+            missing.insert(id.to_owned(), (revision, now + MISSING_ID_TTL));
         }
     }
 
@@ -971,12 +1024,12 @@ impl QuarkCloud {
 
     async fn refresh_catalog(
         &self,
-        observed_generation: Option<u64>,
+        observed_revision: Option<u64>,
     ) -> Result<Arc<CatalogSnapshot>, QuarkCloudError> {
         let mut active = self.inner.in_flight_catalog.lock().await;
         if let Some(snapshot) = self.inner.catalog.lock().await.as_ref()
-            && match observed_generation {
-                Some(generation) => snapshot.generation > generation,
+            && match observed_revision {
+                Some(revision) => snapshot.revision > revision,
                 None => snapshot.loaded_at.elapsed() < self.inner.cache_ttl,
             }
         {
@@ -1008,10 +1061,39 @@ impl QuarkCloud {
             .iter()
             .enumerate()
             .map(|(index, entry)| (entry.item.id.clone(), index))
-            .collect();
+            .collect::<HashMap<_, _>>();
+        let mut videos = Vec::new();
+        let mut photos = Vec::new();
+        for entry in &entries {
+            let item = &entry.item;
+            let list = match item.kind {
+                CloudMediaKind::Video => &mut videos,
+                CloudMediaKind::Photo => &mut photos,
+            };
+            list.push(PreparedCloudMediaEntry {
+                display_name: cloud_filename::display_name(item.kind, &item.file_name),
+                item: item.clone(),
+            });
+        }
+        for list in [&mut videos, &mut photos] {
+            list.sort_by_cached_key(|e| {
+                std::cmp::Reverse((e.display_name.to_lowercase(), e.display_name.clone()))
+            });
+        }
         let mut catalog = self.inner.catalog.lock().await;
+        let generation = catalog.as_ref().map_or(1, |old| {
+            let unchanged = entries.len() == index_by_id.len()
+                && old.entries.len() == entries.len()
+                && entries
+                    .iter()
+                    .all(|e| old.get(&e.item.id).is_some_and(|prev| prev.item == e.item));
+            old.generation + u64::from(!unchanged)
+        });
         let snapshot = Arc::new(CatalogSnapshot {
-            generation: catalog.as_ref().map_or(1, |s| s.generation + 1),
+            generation,
+            videos,
+            photos,
+            revision: catalog.as_ref().map_or(1, |s| s.revision + 1),
             loaded_at: Instant::now(),
             entries,
             index_by_id,
@@ -1200,20 +1282,29 @@ impl CookieStore {
                 path.display()
             )
         })?;
-        let values = parse_cookie_header(&raw)?;
-        Ok(Self {
-            path,
-            values: Arc::new(Mutex::new(values)),
-        })
+        Ok(Self::new(path, parse_cookie_header(&raw)?))
+    }
+
+    fn new(path: PathBuf, values: BTreeMap<String, String>) -> Self {
+        Self {
+            inner: Arc::new(CookieStoreInner {
+                path,
+                values: Mutex::new(values),
+                version: AtomicU64::new(0),
+                persisted_version: AtomicU64::new(0),
+                persist_lock: Mutex::new(()),
+                temp_seq: AtomicU64::new(0),
+            }),
+        }
     }
 
     async fn header(&self) -> String {
-        let values = self.values.lock().await;
+        let values = self.inner.values.lock().await;
         serialize_cookie_header(&values)
     }
 
     async fn value(&self, name: &str) -> Option<String> {
-        self.values.lock().await.get(name).cloned()
+        self.inner.values.lock().await.get(name).cloned()
     }
 
     async fn merge_response_headers(&self, headers: &HeaderMap) -> Result<bool> {
@@ -1223,10 +1314,7 @@ impl CookieStore {
             .filter_map(|value| value.to_str().ok())
             .filter_map(parse_set_cookie)
             .collect::<Vec<_>>();
-        if updates.is_empty() {
-            return Ok(false);
-        }
-        let mut values = self.values.lock().await;
+        let mut values = self.inner.values.lock().await;
         let mut changed = false;
         for update in updates {
             if update.remove {
@@ -1237,9 +1325,43 @@ impl CookieStore {
             }
         }
         if changed {
-            persist_cookie_file(&self.path, &serialize_cookie_header(&values))?;
+            self.inner.version.fetch_add(1, Ordering::AcqRel);
+        }
+        let pending = self.inner.persisted_version.load(Ordering::Acquire)
+            < self.inner.version.load(Ordering::Acquire);
+        drop(values);
+        if pending {
+            // 调用方取消等待时，独立任务仍持有写锁直至原子替换完成。
+            self.spawn_persist_task()
+                .await
+                .context("夸克 Cookie 持久化任务异常退出")??;
         }
         Ok(changed)
+    }
+
+    fn spawn_persist_task(&self) -> tokio::task::JoinHandle<Result<()>> {
+        let inner = self.inner.clone();
+        tokio::spawn(async move {
+            let _guard = inner.persist_lock.lock().await;
+            loop {
+                let (target_ver, serialized) = {
+                    let values = inner.values.lock().await;
+                    let version = inner.version.load(Ordering::Acquire);
+                    if version <= inner.persisted_version.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    (version, serialize_cookie_header(&values))
+                };
+                let path = inner.path.clone();
+                let seq = inner.temp_seq.fetch_add(1, Ordering::Relaxed);
+                tokio::task::spawn_blocking(move || {
+                    persist_cookie_file_atomic(&path, &serialized, target_ver, seq)
+                })
+                .await
+                .context("夸克 Cookie 写入任务异常退出")??;
+                inner.persisted_version.store(target_ver, Ordering::Release);
+            }
+        })
     }
 }
 
@@ -1769,13 +1891,60 @@ fn parse_set_cookie(raw: &str) -> Option<CookieUpdate> {
     })
 }
 
-fn persist_cookie_file(path: &Path, value: &str) -> Result<()> {
-    fs::write(path, value).with_context(|| format!("无法持久化夸克 Cookie：{}", path.display()))?;
+fn persist_cookie_file_atomic(path: &Path, value: &str, version: u64, seq: u64) -> Result<()> {
+    use std::io::Write;
+    let tmp = path.with_file_name(format!(
+        ".cookie.txt.tmp.{}.{version}.{seq}",
+        std::process::id()
+    ));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("无法收紧夸克 Cookie 文件权限：{}", path.display()))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp).context("创建夸克 Cookie 临时文件失败")?;
+    let result = (move || {
+        file.write_all(value.as_bytes())?;
+        file.sync_all()
+    })()
+    .and_then(|_| replace_cookie_file(&tmp, path));
+    if result.is_err()
+        && let Err(error) = fs::remove_file(&tmp)
+    {
+        tracing::warn!("清理夸克 Cookie 临时文件失败：{error}");
+    }
+    result.with_context(|| format!("无法持久化夸克 Cookie：{}", path.display()))
+}
+
+#[cfg(unix)]
+fn replace_cookie_file(tmp: &Path, path: &Path) -> io::Result<()> {
+    fs::rename(tmp, path)
+}
+
+#[cfg(windows)]
+fn replace_cookie_file(tmp: &Path, path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+    }
+    const MOVEFILE_REPLACE_EXISTING: u32 = 1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 8;
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let from = wide(tmp);
+    let to = wide(path);
+    // SAFETY: 两个以零结尾的 UTF-16 路径在同步调用期间均保持有效。
+    if unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
@@ -1834,6 +2003,7 @@ mod tests {
         catalog_requests: Arc<std::sync::Mutex<Vec<StatusCode>>>,
         catalog_status: Arc<std::sync::Mutex<StatusCode>>,
         downloads: Arc<std::sync::Mutex<usize>>,
+        media_headers: Arc<std::sync::Mutex<Vec<HeaderMap>>>,
         media_cookie: Arc<std::sync::Mutex<String>>,
         media_range: Arc<std::sync::Mutex<String>>,
         media_ranges: Arc<std::sync::Mutex<Vec<String>>>,
@@ -1916,6 +2086,7 @@ mod tests {
         State(state): State<MockQuarkState>,
         headers: AxumHeaderMap,
     ) -> AxumResponse {
+        state.media_headers.lock().unwrap().push(headers.clone());
         *state.media_cookie.lock().unwrap() = headers
             .get(COOKIE)
             .and_then(|value| value.to_str().ok())
@@ -1959,6 +2130,7 @@ mod tests {
             catalog_requests: Arc::default(),
             catalog_status: Arc::default(),
             downloads: Arc::default(),
+            media_headers: Arc::default(),
             media_cookie: Arc::new(std::sync::Mutex::new(String::new())),
             media_range: Arc::new(std::sync::Mutex::new(String::new())),
             media_ranges: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -1971,6 +2143,7 @@ mod tests {
             .route("/1/clouddrive/file/sort", get(mock_file_list))
             .route("/1/clouddrive/file/download", post(mock_download))
             .route("/media/video", get(mock_media))
+            .route("/media/thumbnail", get(mock_media))
             .with_state(state.clone());
         let handle = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
@@ -1978,11 +2151,228 @@ mod tests {
         (state, handle)
     }
 
+    #[tokio::test]
+    async fn 缩略图鉴权条件透传与上游失效重试() {
+        use crate::api::tests::{assert_cloud_cache, test_app_with_cloud};
+        use axum::http::{
+            Request,
+            header::{ETAG, LAST_MODIFIED},
+        };
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        let (mock, server) = start_mock_quark().await;
+        let dir = tempdir().unwrap();
+        let cloud = mock_cloud(&mock, &dir.path().join("cookie.txt")).await;
+        let (_root, app, _) =
+            test_app_with_cloud(Some(crate::cloud::CloudSource::Quark(cloud.clone())));
+        let uri = "/api/v1/cloud/media/photo/thumbnail";
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(IF_NONE_MATCH, "*")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(mock.catalog_requests.lock().unwrap().is_empty());
+        let tag = "\"picture\"";
+        let date = "Wed, 21 Oct 2015 07:28:00 GMT";
+        let request = |path: &str| {
+            Request::builder()
+                .uri(path)
+                .header(
+                    "authorization",
+                    format!("Bearer {}", crate::auth::TEST_SESSION_TOKEN),
+                )
+                .header(IF_NONE_MATCH, tag)
+                .header(IF_MODIFIED_SINCE, date)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let upstream = |status| {
+            AxumResponse::builder()
+                .status(status)
+                .header(ETAG, tag)
+                .header(LAST_MODIFIED, date)
+                .header(CONTENT_TYPE, "image/jpeg")
+                .header(ACCEPT_RANGES, "bytes")
+                .header(CONTENT_RANGE, "bytes 0-9/10")
+                .body(Body::empty())
+                .unwrap()
+        };
+        for stale in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::PRECONDITION_FAILED,
+        ] {
+            for final_status in [StatusCode::NOT_MODIFIED, stale] {
+                mock.responses
+                    .lock()
+                    .unwrap()
+                    .extend([upstream(stale), upstream(final_status)]);
+                let response = app.clone().oneshot(request(uri)).await.unwrap();
+                let requests = std::mem::take(&mut *mock.media_headers.lock().unwrap());
+                assert_eq!(requests.len(), 2);
+                for headers in requests {
+                    assert_eq!(headers[IF_NONE_MATCH], tag);
+                    assert_eq!(headers[IF_MODIFIED_SINCE], date);
+                }
+                if final_status == StatusCode::NOT_MODIFIED {
+                    assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+                    assert_cloud_cache(&response, "private, max-age=3600");
+                    assert_eq!(response.headers()[ETAG], tag);
+                    assert_eq!(response.headers()[LAST_MODIFIED], date);
+                    for name in [CONTENT_TYPE, CONTENT_LENGTH, CONTENT_RANGE, ACCEPT_RANGES] {
+                        assert!(
+                            !response.headers().contains_key(&name),
+                            "{name}: {:?}",
+                            response.headers()
+                        );
+                    }
+                    assert!(
+                        response
+                            .into_body()
+                            .collect()
+                            .await
+                            .unwrap()
+                            .to_bytes()
+                            .is_empty()
+                    );
+                } else {
+                    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                    let body: Value = serde_json::from_slice(
+                        &response.into_body().collect().await.unwrap().to_bytes(),
+                    )
+                    .unwrap();
+                    assert_eq!(body["error"]["code"], "quark_unauthorized");
+                }
+            }
+        }
+        assert_eq!(mock.catalog_requests.lock().unwrap().len(), 7);
+        let mut entries = cloud.load_catalog().await.unwrap().entries.clone();
+        entries
+            .iter_mut()
+            .find(|e| e.item.id == "photo")
+            .unwrap()
+            .thumbnail_source = None;
+        cloud.publish_catalog(entries).await;
+        mock.responses
+            .lock()
+            .unwrap()
+            .push_back(upstream(StatusCode::NOT_MODIFIED));
+        let response = app.clone().oneshot(request(uri)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(*mock.downloads.lock().unwrap(), 1);
+        let headers = mock.media_headers.lock().unwrap().pop().unwrap();
+        assert_eq!(headers[IF_NONE_MATCH], tag);
+        assert_eq!(headers[IF_MODIFIED_SINCE], date);
+        let mut invalid = request(uri);
+        invalid
+            .headers_mut()
+            .insert(IF_NONE_MATCH, HeaderValue::from_static("a\tb"));
+        mock.responses
+            .lock()
+            .unwrap()
+            .push_back(upstream(StatusCode::OK));
+        let response = app.clone().oneshot(invalid).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = mock.media_headers.lock().unwrap().pop().unwrap();
+        assert!(!headers.contains_key(IF_NONE_MATCH) && !headers.contains_key(IF_MODIFIED_SINCE));
+        let content = app
+            .oneshot(request("/api/v1/cloud/media/photo/content"))
+            .await
+            .unwrap();
+        assert!(content.status().is_success());
+        let headers = mock.media_headers.lock().unwrap().pop().unwrap();
+        assert!(!headers.contains_key(IF_NONE_MATCH) && !headers.contains_key(IF_MODIFIED_SINCE));
+        server.abort();
+    }
+
     #[test]
     fn cookie_解析保留等号并拒绝多行内容() {
         let values = parse_cookie_header("\u{feff}alpha=1; token=a+b/c==; __puus=old\r\n").unwrap();
         assert_eq!(values["token"], "a+b/c==");
         assert!(parse_cookie_header("alpha=1\nbeta=2").is_err());
+    }
+
+    #[tokio::test]
+    async fn cookie_副本并发更新原子覆盖且取消等待仍落盘() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("cookie.txt");
+        fs::write(&path, "session=base").unwrap();
+        let store = CookieStore::load(path.clone()).await.unwrap();
+        let guard = store.inner.persist_lock.lock().await;
+        let mut headers = HeaderMap::new();
+        headers.insert(SET_COOKIE, HeaderValue::from_static("session=renewed"));
+        {
+            let mut task = std::pin::pin!(store.merge_response_headers(&headers));
+            assert!(futures_util::poll!(&mut task).is_pending());
+            assert_eq!(store.inner.version.load(Ordering::Acquire), 1);
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), "session=base");
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while store.inner.persisted_version.load(Ordering::Acquire) < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "session=renewed");
+        join_all((0..20).map(|i| {
+            let copy = store.clone();
+            async move {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    SET_COOKIE,
+                    HeaderValue::from_str(&format!("key{i}={i}")).unwrap(),
+                );
+                assert!(copy.merge_response_headers(&headers).await.unwrap());
+            }
+        }))
+        .await;
+        assert_eq!(store.inner.version.load(Ordering::Acquire), 21);
+        assert_eq!(store.inner.persisted_version.load(Ordering::Acquire), 21);
+        let disk = fs::read_to_string(&path).unwrap();
+        assert_eq!(disk, store.header().await);
+        assert_eq!(parse_cookie_header(&disk).unwrap().len(), 21);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cookie_替换失败不推进版本且空响应可重试() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("cookie.txt");
+        fs::create_dir(&path).unwrap();
+        let store = CookieStore::new(path.clone(), BTreeMap::new());
+        let mut headers = HeaderMap::new();
+        headers.insert(SET_COOKIE, HeaderValue::from_static("__puus=latest"));
+        assert!(store.merge_response_headers(&headers).await.is_err());
+        assert_eq!(store.inner.version.load(Ordering::Acquire), 1);
+        assert_eq!(store.inner.persisted_version.load(Ordering::Acquire), 0);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        fs::remove_dir(&path).unwrap();
+        assert!(
+            !store
+                .clone()
+                .merge_response_headers(&HeaderMap::new())
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.inner.persisted_version.load(Ordering::Acquire), 1);
+        assert_eq!(fs::read_to_string(path).unwrap(), "__puus=latest");
     }
 
     #[tokio::test]
@@ -2226,6 +2616,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn 目录换签和乱序不改变代次而业务变化递增() {
+        let (mock, server) = start_mock_quark().await;
+        let dir = tempdir().unwrap();
+        let cloud = mock_cloud(&mock, &dir.path().join("cookie.txt")).await;
+        let first = cloud.load_catalog().await.unwrap();
+        assert_eq!(first.generation, 1);
+        let mut entries = first.entries.clone();
+        entries.reverse();
+        entries[0].thumbnail_source = None;
+        let refreshed = cloud.publish_catalog(entries.clone()).await;
+        assert_eq!(refreshed.generation, 1);
+        assert!(
+            refreshed
+                .get(&entries[0].item.id)
+                .unwrap()
+                .thumbnail_source
+                .is_none()
+        );
+        entries[0].item.modified_at += 1;
+        assert_eq!(cloud.publish_catalog(entries.clone()).await.generation, 2);
+        entries[0].item.file_name.push_str(".new");
+        assert_eq!(cloud.publish_catalog(entries.clone()).await.generation, 3);
+        entries[1] = entries[0].clone();
+        assert_eq!(cloud.publish_catalog(entries.clone()).await.generation, 4);
+        entries.pop();
+        assert_eq!(cloud.publish_catalog(entries).await.generation, 5);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn 目录快照按索引查找且并发强刷仅扫描一次() {
         let (mock, server) = start_mock_quark().await;
         let directory = tempdir().unwrap();
@@ -2252,10 +2672,10 @@ mod tests {
         );
         assert_eq!(mock.catalog_requests.lock().unwrap().len(), 1);
 
-        let results =
-            join_all((0..12).map(|_| cloud.refresh_catalog(Some(first.generation)))).await;
-        let latest = cloud.refresh_catalog(Some(first.generation)).await.unwrap();
-        assert_eq!(latest.generation, first.generation + 1);
+        let results = join_all((0..12).map(|_| cloud.refresh_catalog(Some(first.revision)))).await;
+        let latest = cloud.refresh_catalog(Some(first.revision)).await.unwrap();
+        assert_eq!(latest.revision, first.revision + 1);
+        assert_eq!(latest.generation, first.generation);
         for result in results {
             assert!(Arc::ptr_eq(&result.unwrap(), &latest));
         }
@@ -2305,7 +2725,7 @@ mod tests {
             );
         }
         assert_eq!(mock.catalog_requests.lock().unwrap().len(), 7);
-        let (generation, expires) = cloud.inner.missing_ids.lock().await["missing"];
+        let (revision, expires) = cloud.inner.missing_ids.lock().await["missing"];
         assert!(expires >= before + Duration::from_secs(15));
         assert!(expires <= Instant::now() + Duration::from_secs(15));
         cloud
@@ -2321,15 +2741,10 @@ mod tests {
             Err(QuarkCloudError::NotFound)
         );
         let current = cloud.cached_catalog().await.unwrap();
-        assert_eq!(current.generation, generation + 1);
-        cloud
-            .refresh_catalog(Some(current.generation))
-            .await
-            .unwrap();
+        assert_eq!(current.revision, revision + 1);
+        cloud.refresh_catalog(Some(current.revision)).await.unwrap();
         assert!(cloud.inner.missing_ids.lock().await.is_empty());
-        cloud
-            .remember_missing_id("missing", current.generation)
-            .await;
+        cloud.remember_missing_id("missing", current.revision).await;
         assert!(cloud.inner.missing_ids.lock().await.is_empty());
         assert_eq!(
             cloud.ensure_entry("missing").await,

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:bobo_learning/data/services/video_api_service.dart';
 import 'package:bobo_learning/domain/models/video_item.dart';
 import 'package:bobo_learning/domain/repositories/video_repository.dart';
@@ -65,6 +67,36 @@ void main() {
       expect(viewModel.state, HomeLoadState.error);
       expect(viewModel.errorMessage, '服务暂时不可用');
     });
+
+    test('切换账号清空早教列表且旧账号在途请求不覆盖新账号', () async {
+      final firstGate = Completer<List<VideoItem>>();
+      final secondGate = Completer<List<VideoItem>>();
+      var calls = 0;
+      final repository = _SequencedVideoRepository(() {
+        calls += 1;
+        return calls == 1 ? firstGate.future : secondGate.future;
+      });
+      final viewModel = HomeViewModel(repository: repository)..setAccount(1);
+
+      final firstLoad = viewModel.loadInitial();
+      expect(viewModel.state, HomeLoadState.loading);
+
+      viewModel.setAccount(2);
+      expect(viewModel.state, HomeLoadState.initial);
+      expect(viewModel.items, isEmpty);
+
+      final secondLoad = viewModel.loadInitial();
+      firstGate.complete([_video('old')]);
+      await firstLoad;
+      expect(viewModel.state, HomeLoadState.loading);
+      expect(viewModel.items, isEmpty);
+
+      secondGate.complete([_video('new')]);
+      await secondLoad;
+      expect(viewModel.state, HomeLoadState.ready);
+      expect(viewModel.items.single.id, 'new');
+      viewModel.dispose();
+    });
   });
 }
 
@@ -90,4 +122,13 @@ class _FakeVideoRepository implements VideoRepository {
     }
     return result;
   }
+}
+
+class _SequencedVideoRepository implements VideoRepository {
+  const _SequencedVideoRepository(this._handler);
+
+  final Future<List<VideoItem>> Function() _handler;
+
+  @override
+  Future<List<VideoItem>> fetchVideos() => _handler();
 }

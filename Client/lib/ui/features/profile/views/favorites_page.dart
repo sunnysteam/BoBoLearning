@@ -71,11 +71,13 @@ class _FavoritesPageState extends State<FavoritesPage> {
     final generation = scope.viewModel.sessionGeneration;
     final category = _category;
     final refs = scope.viewModel.inCategory(category).map((entry) => entry.ref).toList();
+    bool isStale() => !mounted || category != _category || generation != scope.viewModel.sessionGeneration;
     setState(() => _opening = selected.ref);
     try {
       Widget page;
       if (category == FavoriteCategory.earlyLearning) {
         final catalog = await scope.videoRepository.fetchVideos();
+        if (isStale()) return;
         final byId = {for (final video in catalog) video.id: video};
         final items = refs.map((ref) => byId[ref.mediaId]).nonNulls.toList(growable: false);
         final index = items.indexWhere((item) => item.id == selected.ref.mediaId);
@@ -92,6 +94,7 @@ class _FavoritesPageState extends State<FavoritesPage> {
             ? CloudMediaKind.video
             : CloudMediaKind.photo;
         final catalog = await scope.cloudRepository.fetchMedia(kind);
+        if (isStale()) return;
         final byKey = {for (final item in catalog) (item.source, item.id): item};
         final items = refs
             .map((ref) => byKey[(ref.source, ref.mediaId)])
@@ -101,10 +104,13 @@ class _FavoritesPageState extends State<FavoritesPage> {
           (item) => item.id == selected.ref.mediaId && item.source == selected.ref.source,
         );
         if (index < 0) throw const _MissingFavorite();
-        if (kind == CloudMediaKind.video && mounted) {
+        if (kind == CloudMediaKind.video && items.isNotEmpty) {
           final comments = CommentsScope.maybeOf(context);
           if (comments != null) {
-            for (final cloudItem in items) {
+            final start = (index - 2).clamp(0, items.length - 1);
+            final end = (index + 2).clamp(0, items.length - 1);
+            for (var itemIndex = start; itemIndex <= end; itemIndex += 1) {
+              final cloudItem = items[itemIndex];
               if (cloudItem.commentCount > 0) {
                 comments
                     .thread(
@@ -135,19 +141,21 @@ class _FavoritesPageState extends State<FavoritesPage> {
                 ),
               );
       }
-      if (!mounted || category != _category || generation != scope.viewModel.sessionGeneration) {
+      if (isStale()) {
         if (page is PlayerPage) page.viewModel.dispose();
         return;
       }
       await Navigator.of(context).push<void>(MaterialPageRoute<void>(builder: (_) => page));
-      if (mounted) await scope.viewModel.load(force: true);
+      if (mounted && generation == scope.viewModel.sessionGeneration) {
+        await scope.viewModel.load(force: true);
+      }
     } on _MissingFavorite {
-      if (mounted) {
+      if (!isStale()) {
         _unavailable.add(selected.ref);
         _message('内容已不存在或来源已变化，可以取消这条收藏');
       }
     } on Object {
-      if (mounted) _message('暂时无法打开内容，请检查网络后重试');
+      if (!isStale()) _message('暂时无法打开内容，请检查网络后重试');
     } finally {
       if (mounted) setState(() => _opening = null);
     }

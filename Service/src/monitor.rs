@@ -130,14 +130,17 @@ fn spawn_event_monitor(
                 }
             }
 
-            refresh_catalog(
+            if let Some((generation, catalog)) = refresh_catalog(
                 scanner.clone(),
                 store.clone(),
                 Arc::clone(&scan_guard),
                 "文件事件",
             )
-            .await;
-            hls.enqueue_entries(store.snapshot().await.entries()).await;
+            .await
+            {
+                hls.enqueue_catalog_entries(generation, catalog.entries())
+                    .await;
+            }
         }
         info!("媒体目录监听任务已停止");
     })
@@ -162,13 +165,14 @@ fn spawn_periodic_scan(
                     }
                 }
                 _ = interval.tick() => {
-                    refresh_catalog(
+                    if let Some((generation, catalog)) = refresh_catalog(
                         scanner.clone(),
                         store.clone(),
                         Arc::clone(&scan_guard),
                         "周期任务",
-                    ).await;
-                    hls.enqueue_entries(store.snapshot().await.entries()).await;
+                    ).await {
+                        hls.enqueue_catalog_entries(generation, catalog.entries()).await;
+                    }
                 }
             }
         }

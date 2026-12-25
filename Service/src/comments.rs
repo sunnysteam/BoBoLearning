@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use axum::{
     Extension, Json,
     extract::{Query, State},
@@ -7,10 +7,11 @@ use axum::{
 };
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::Ordering;
 
 use crate::{
     api::{AppState, RequestSession, cloud_source_key, error_response},
-    auth::{AuthService, open_connection, unix_timestamp},
+    auth::{AuthService, unix_timestamp},
     cloud::CloudMediaKind,
     favorites::FavoriteCategory,
 };
@@ -111,9 +112,7 @@ enum WriteOutcome {
 
 impl AuthService {
     async fn read_comments(&self, query: CommentQuery, count_only: bool) -> Result<CommentPage> {
-        let path = self.database_path.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut connection = open_connection(&path)?;
+        self.with_connection("读取评论", move |connection| {
             let tx = connection.transaction()?;
             let total = tx.query_row("SELECT COUNT(*) FROM comments WHERE category=?1 AND source=?2 AND media_id=?3",
                 params![query.category.as_str(),query.source,query.media_id], |r| r.get(0))?;
@@ -124,17 +123,17 @@ impl AuthService {
                 items = statement.query_map(params![query.category.as_str(),query.source,query.media_id], read_comment)?.collect::<rusqlite::Result<Vec<_>>>()?;
             }
             Ok(CommentPage { items,total })
-        }).await.context("读取评论任务异常退出")?
+        }).await
     }
 
     async fn write_comment(&self, user_id: i64, input: CreateComment) -> Result<WriteOutcome> {
-        let path = self.database_path.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut connection = open_connection(&path)?;
+        let version = self.engagement_version.clone();
+        self.with_connection("保存评论", move |connection| {
             let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             // 同一发送请求可以安全重试，避免超时后重复评论。
             let existing = tx.query_row("SELECT id, category, source, media_id, content, parent_id FROM comments WHERE user_id=?1 AND request_id=?2",
                 params![user_id,input.request_id], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,Option<i64>>(5)?))).optional()?;
+            let inserted = existing.is_none();
             let id = if let Some((id,category,source,media_id,content,parent)) = existing {
                 if category != input.category.as_str() || source != input.source || media_id != input.media_id || content != input.content || parent != input.parent_id {
                     return Ok(WriteOutcome::Conflict);
@@ -154,8 +153,9 @@ impl AuthService {
             let total = tx.query_row("SELECT COUNT(*) FROM comments WHERE category=?1 AND source=?2 AND media_id=?3",
                 params![input.category.as_str(),input.source,input.media_id], |r|r.get(0))?;
             tx.commit()?;
+            if inserted { version.fetch_add(1, Ordering::AcqRel); }
             Ok(WriteOutcome::Saved(item,total))
-        }).await.context("保存评论任务异常退出")?
+        }).await
     }
 }
 
@@ -292,6 +292,7 @@ pub async fn create(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::open_connection;
     fn query(media: &str) -> CommentQuery {
         CommentQuery {
             category: FavoriteCategory::EarlyLearning,
@@ -309,6 +310,57 @@ mod tests {
             request_id: request.into(),
         }
     }
+    #[tokio::test]
+    async fn 并发登录鉴权与收藏评论读写保持一致() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = AuthService::for_tests(dir.path().join("auth.db"));
+        let writes = futures_util::future::join_all((0..32).map(|i| {
+            let service = auth.clone();
+            async move {
+                let user = service
+                    .authenticate(crate::auth::TEST_SESSION_TOKEN.into())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let media = format!("media-{i}");
+                service
+                    .set_favorite(
+                        user.id,
+                        FavoriteCategory::EarlyLearning,
+                        "local".into(),
+                        media.clone(),
+                        Some(media.clone()),
+                    )
+                    .await
+                    .unwrap();
+                let result = service
+                    .write_comment(user.id, input(&media, &format!("request-{i}"), None))
+                    .await
+                    .unwrap();
+                assert!(matches!(result, WriteOutcome::Saved(_, 1)));
+            }
+        }));
+        let (login, ()) = tokio::join!(auth.login("yxb".into(), "test-password".into()), async {
+            writes.await;
+        });
+        let session = login.unwrap().unwrap();
+        assert_eq!(
+            auth.authenticate(session.token).await.unwrap(),
+            Some(session.user)
+        );
+        let counts = auth
+            .media_engagement_counts(FavoriteCategory::EarlyLearning, "local")
+            .await
+            .unwrap();
+        assert_eq!(counts.len(), 32);
+        assert!(
+            counts
+                .values()
+                .all(|c| c.favorite_count == 1 && c.comment_count == 1)
+        );
+        assert_eq!(auth.engagement_version(), 65);
+    }
+
     #[tokio::test]
     async fn 评论回复共享昵称动态更新且重试不重复() {
         let dir = tempfile::tempdir().unwrap();

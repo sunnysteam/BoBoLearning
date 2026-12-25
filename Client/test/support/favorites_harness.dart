@@ -85,6 +85,8 @@ class FavoritesHarness {
 class FavoriteTestRepository implements VideoRepository, CloudMediaRepository {
   bool missing = false;
   int fetches = 0;
+  Completer<List<CloudMediaItem>>? cloudMediaGate;
+  List<CloudMediaItem>? customCloudItems;
   @override
   Future<List<VideoItem>> fetchVideos() async {
     fetches++;
@@ -94,6 +96,8 @@ class FavoriteTestRepository implements VideoRepository, CloudMediaRepository {
   @override
   Future<List<CloudMediaItem>> fetchMedia(CloudMediaKind kind) async {
     fetches++;
+    if (cloudMediaGate != null) return cloudMediaGate!.future;
+    if (customCloudItems != null) return customCloudItems!;
     return missing ? [] : [media('1', kind), media('2', kind)];
   }
 
@@ -103,17 +107,19 @@ class FavoriteTestRepository implements VideoRepository, CloudMediaRepository {
     coverUri: Uri.parse('https://service.test/$id.png'),
     streamUri: Uri.parse('https://service.test/$id.mp4'),
   );
-  static CloudMediaItem media(String id, CloudMediaKind kind) => CloudMediaItem(
-    id: id,
-    source: 'quark',
-    fileName: '媒体$id',
-    kind: kind,
-    sizeBytes: 100,
-    modifiedAt: 0,
-    thumbnailUri: Uri.parse('https://service.test/$id.png'),
-    contentUri: Uri.parse('https://service.test/$id'),
-    directContentUri: Uri.parse('https://service.test/$id'),
-  );
+  static CloudMediaItem media(String id, CloudMediaKind kind, {int commentCount = 0}) =>
+      CloudMediaItem(
+        id: id,
+        source: 'quark',
+        fileName: '媒体$id',
+        kind: kind,
+        sizeBytes: 100,
+        modifiedAt: 0,
+        commentCount: commentCount,
+        thumbnailUri: Uri.parse('https://service.test/$id.png'),
+        contentUri: Uri.parse('https://service.test/$id'),
+        directContentUri: Uri.parse('https://service.test/$id'),
+      );
 }
 
 class FavoriteTestPlaybackFactory implements PlaybackControllerFactory {

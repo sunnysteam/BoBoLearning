@@ -23,11 +23,33 @@ class CloudMediaApiService {
   final Uri apiBaseUri;
 
   Future<List<CloudMediaApiModel>> fetchMedia(CloudMediaKind kind) async {
+    final result = await fetchMediaConditional(kind);
+    if (result.notModified || result.items == null) {
+      throw const CloudMediaApiException('云端内容列表返回了意外的 304 响应');
+    }
+    return result.items!;
+  }
+
+  Future<({bool notModified, List<CloudMediaApiModel>? items, String? etag})> fetchMediaConditional(
+    CloudMediaKind kind, {
+    String? ifNoneMatch,
+  }) async {
     final path = kind == CloudMediaKind.video ? 'cloud/videos' : 'cloud/photos';
+    final normalizedIfNoneMatch = _normalizeEtag(ifNoneMatch);
+    final headers = normalizedIfNoneMatch == null
+        ? null
+        : <String, String>{'If-None-Match': normalizedIfNoneMatch};
     try {
       final response = await client
-          .get(apiBaseUri.resolve(path))
+          .get(apiBaseUri.resolve(path), headers: headers)
           .timeout(const Duration(seconds: 15));
+      if (response.statusCode == 304) {
+        return (
+          notModified: true,
+          items: null,
+          etag: _extractEtag(response) ?? normalizedIfNoneMatch,
+        );
+      }
       if (response.statusCode != 200) {
         throw CloudMediaApiException(_extractErrorMessage(response));
       }
@@ -40,7 +62,7 @@ class CloudMediaApiService {
       if (rawItems is! List<dynamic>) {
         throw const CloudMediaApiException('云端内容列表缺少 items 字段');
       }
-      return rawItems
+      final items = rawItems
           .map((Object? item) {
             if (item is! Map<String, dynamic>) {
               throw const CloudMediaApiException('云端内容条目格式不正确');
@@ -48,6 +70,7 @@ class CloudMediaApiService {
             return CloudMediaApiModel.fromJson(Map<String, Object?>.from(item));
           })
           .toList(growable: false);
+      return (notModified: false, items: items, etag: _extractEtag(response));
     } on TimeoutException {
       throw const CloudMediaApiException('连接夸克网盘超时啦，请稍后再试');
     } on http.ClientException {
@@ -104,5 +127,22 @@ class CloudMediaApiService {
       // 非 JSON 错误响应使用统一中文提示。
     }
     return '夸克网盘服务开小差了（${response.statusCode}）';
+  }
+
+  String? _extractEtag(http.Response response) {
+    for (final entry in response.headers.entries) {
+      if (entry.key.toLowerCase() == 'etag') {
+        return _normalizeEtag(entry.value);
+      }
+    }
+    return null;
+  }
+
+  String? _normalizeEtag(String? value) {
+    final trimmed = value?.trim();
+    if (trimmed == null || trimmed.isEmpty) {
+      return null;
+    }
+    return trimmed;
   }
 }

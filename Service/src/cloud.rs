@@ -1,11 +1,11 @@
-use std::{io, pin::Pin};
+use std::{io, pin::Pin, sync::Arc};
 
 use anyhow::Result;
 use axum::{body::Bytes, http::HeaderMap};
 use futures_util::Stream;
 use reqwest::{Method, Response, Url};
 
-use crate::quark::{QuarkCloud, QuarkCloudError};
+use crate::quark::{CatalogSnapshot, QuarkCloud, QuarkCloudError};
 
 /// 云端媒体类型。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -31,6 +31,17 @@ pub struct CloudMediaItem {
     pub size_bytes: i64,
     pub modified_at: i64,
     pub kind: CloudMediaKind,
+}
+
+pub(crate) struct PreparedCloudMediaEntry {
+    pub item: CloudMediaItem,
+    pub display_name: String,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct ConditionalHeaders<'a> {
+    pub if_none_match: Option<&'a str>,
+    pub if_modified_since: Option<&'a str>,
 }
 
 /// 云端内容代理直接转发上游响应或按顺序输出并发分片。
@@ -107,13 +118,12 @@ impl CloudSource {
         matches!(self, Self::Quark(_))
     }
 
-    pub async fn list_media(
+    pub(crate) async fn catalog_snapshot(
         &self,
-        kind: CloudMediaKind,
-    ) -> std::result::Result<Vec<CloudMediaItem>, CloudSourceError> {
+    ) -> Result<(&str, Arc<CatalogSnapshot>), CloudSourceError> {
         match self {
             Self::Quark(cloud) => cloud
-                .list_media(kind)
+                .catalog_snapshot()
                 .await
                 .map_err(CloudSourceError::Quark),
         }
@@ -136,10 +146,11 @@ impl CloudSource {
         &self,
         id: &str,
         method: Method,
+        conditional: ConditionalHeaders<'_>,
     ) -> std::result::Result<Response, CloudSourceError> {
         match self {
             Self::Quark(cloud) => cloud
-                .proxy_thumbnail(id, method)
+                .proxy_thumbnail(id, method, conditional)
                 .await
                 .map_err(CloudSourceError::Quark),
         }

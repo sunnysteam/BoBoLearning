@@ -70,6 +70,9 @@ class _BoBoLearningAppState extends State<BoBoLearningApp> with WidgetsBindingOb
   final PlaybackControllerFactory _playbackControllerFactory = const VideoPlayerControllerFactory();
   final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
   AuthState _lastAuthState = AuthState.initializing;
+  int? _lastAuthAccountId;
+  String? _lastAccessToken;
+  int _authSessionEpoch = 0;
 
   @override
   void initState() {
@@ -85,6 +88,7 @@ class _BoBoLearningAppState extends State<BoBoLearningApp> with WidgetsBindingOb
       inner: _httpClient,
       accessTokenProvider: () => _authViewModel.accessToken,
       onUnauthorized: _authViewModel.handleUnauthorized,
+      sessionEpochProvider: () => _authSessionEpoch,
     );
     final VideoApiService apiService = VideoApiService(
       client: _authenticatedHttpClient,
@@ -131,8 +135,20 @@ class _BoBoLearningAppState extends State<BoBoLearningApp> with WidgetsBindingOb
 
   void _handleAuthStateChanged() {
     final next = _authViewModel.state;
-    _favoritesViewModel.setAccount(_authViewModel.user?.id);
-    _commentsViewModel.setAccount(_authViewModel.user?.id);
+    final accountId = _authViewModel.user?.id;
+    final accessToken = _authViewModel.accessToken;
+    if (accountId != _lastAuthAccountId ||
+        accessToken != _lastAccessToken ||
+        (_lastAuthState == AuthState.signedIn && next != AuthState.signedIn)) {
+      _authSessionEpoch += 1;
+      _lastAuthAccountId = accountId;
+      _lastAccessToken = accessToken;
+    }
+    _favoritesViewModel.setAccount(accountId);
+    _commentsViewModel.setAccount(accountId);
+    _homeViewModel.setAccount(accountId);
+    _cloudVideoViewModel.setAccount(accountId);
+    _cloudAlbumViewModel.setAccount(accountId);
     if (_lastAuthState == AuthState.signedIn && next == AuthState.signedOut) {
       _navigatorKey.currentState?.popUntil((route) => route.isFirst);
     }

@@ -3,8 +3,9 @@ use std::collections::HashMap;
 use anyhow::{Context, Result};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::Ordering;
 
-use crate::auth::{AuthService, open_connection, unix_timestamp};
+use crate::auth::{AuthService, unix_timestamp};
 
 /// 收藏保存稳定资源标识，不持久化网盘临时地址或认证信息。
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -61,11 +62,9 @@ impl AuthService {
         category: FavoriteCategory,
         source: &str,
     ) -> Result<HashMap<String, MediaEngagementCounts>> {
-        let path = self.database_path.clone();
         let category = category.as_str().to_owned();
         let source = source.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let connection = open_connection(&path)?;
+        self.with_connection("读取媒体互动计数", move |connection| {
             let mut query = connection.prepare(
                 "SELECT media_id, SUM(favorite_count), SUM(comment_count)
                  FROM (
@@ -89,13 +88,10 @@ impl AuthService {
                 .context("读取媒体互动计数失败")
         })
         .await
-        .context("读取媒体互动计数任务异常退出")?
     }
 
     pub async fn list_favorites(&self, user_id: i64) -> Result<Vec<FavoriteRecord>> {
-        let path = self.database_path.clone();
-        tokio::task::spawn_blocking(move || {
-            let connection = open_connection(&path)?;
+        self.with_connection("读取收藏", move |connection| {
             let mut query = connection.prepare(
                 "SELECT category, source, media_id, title, created_at FROM favorites
                  WHERE user_id = ?1 ORDER BY created_at DESC, rowid DESC",
@@ -120,7 +116,6 @@ impl AuthService {
                 .context("读取收藏失败")
         })
         .await
-        .context("读取收藏任务异常退出")?
     }
 
     /// 明确设为收藏或取消，重试相同请求不会重复插入或反转状态。
@@ -132,32 +127,44 @@ impl AuthService {
         media_id: String,
         title: Option<String>,
     ) -> Result<()> {
-        let path = self.database_path.clone();
-        tokio::task::spawn_blocking(move || {
-            let connection = open_connection(&path)?;
-            if let Some(title) = title {
-                connection.execute(
+        let version = self.engagement_version.clone();
+        self.with_connection("更新收藏", move |connection| {
+            let affected = if let Some(title) = title {
+                let transaction = connection.transaction()?;
+                let inserted = transaction.execute(
                     "INSERT INTO favorites(user_id, category, source, media_id, title, created_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                     ON CONFLICT(user_id, category, source, media_id) DO UPDATE SET title = excluded.title",
+                     ON CONFLICT(user_id, category, source, media_id) DO NOTHING",
                     params![user_id, category.as_str(), source, media_id, title, unix_timestamp()?],
                 )?;
+                if inserted == 0 {
+                    transaction.execute(
+                        "UPDATE favorites SET title = ?5
+                         WHERE user_id = ?1 AND category = ?2 AND source = ?3 AND media_id = ?4 AND title IS NOT ?5",
+                        params![user_id, category.as_str(), source, media_id, title],
+                    )?;
+                }
+                transaction.commit()?;
+                inserted
             } else {
                 connection.execute(
                     "DELETE FROM favorites WHERE user_id = ?1 AND category = ?2 AND source = ?3 AND media_id = ?4",
                     params![user_id, category.as_str(), source, media_id],
-                )?;
+                )?
+            };
+            if affected > 0 {
+                version.fetch_add(1, Ordering::AcqRel);
             }
             Ok(())
         })
         .await
-        .context("更新收藏任务异常退出")?
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::open_connection;
 
     #[tokio::test]
     async fn 收藏按账号分类来源隔离且幂等持久化() {
@@ -201,6 +208,18 @@ mod tests {
             .unwrap();
         assert_eq!(service.list_favorites(1).await.unwrap().len(), 3);
         assert_eq!(service.list_favorites(2).await.unwrap().len(), 1);
+        let version = service.engagement_version();
+        service
+            .set_favorite(
+                2,
+                FavoriteCategory::CloudPhoto,
+                "quark".into(),
+                "same-id".into(),
+                Some("新标题".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(service.engagement_version(), version);
         for _ in 0..2 {
             service
                 .set_favorite(
@@ -215,10 +234,7 @@ mod tests {
         }
         let restored = AuthService::for_tests(path);
         assert_eq!(restored.list_favorites(1).await.unwrap().len(), 2);
-        assert_eq!(
-            restored.list_favorites(2).await.unwrap()[0].title,
-            "另一个用户"
-        );
+        assert_eq!(restored.list_favorites(2).await.unwrap()[0].title, "新标题");
     }
 
     #[tokio::test]

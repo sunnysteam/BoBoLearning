@@ -1,7 +1,11 @@
 use std::{
     fs,
+    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -31,10 +35,78 @@ pub struct AuthSession {
     pub expires_at: i64,
 }
 
+#[derive(Clone)]
+struct SqlitePool {
+    path: Arc<PathBuf>,
+    idle: Arc<Mutex<Vec<Connection>>>,
+    permits: Arc<tokio::sync::Semaphore>,
+}
+
+impl SqlitePool {
+    const MAX_IDLE: usize = 8;
+    const MAX_CONNECTIONS: usize = 16;
+
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path: Arc::new(path),
+            idle: Arc::default(),
+            permits: Arc::new(tokio::sync::Semaphore::new(Self::MAX_CONNECTIONS)),
+        }
+    }
+
+    fn checkout(&self) -> Result<PooledConnection<'_>> {
+        let cached = self
+            .idle
+            .lock()
+            .map_err(|_| anyhow::anyhow!("连接池锁异常"))?
+            .pop();
+        let connection = match cached {
+            Some(conn) => conn,
+            None => open_connection(&self.path)?,
+        };
+        Ok(PooledConnection {
+            connection: Some(connection),
+            pool: self,
+        })
+    }
+}
+
+struct PooledConnection<'a> {
+    connection: Option<Connection>,
+    pool: &'a SqlitePool,
+}
+
+impl Deref for PooledConnection<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.connection.as_ref().expect("仅在析构时取走连接")
+    }
+}
+
+impl DerefMut for PooledConnection<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.connection.as_mut().expect("仅在析构时取走连接")
+    }
+}
+
+impl Drop for PooledConnection<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.connection.take()
+            && conn.is_autocommit()
+            && let Ok(mut idle) = self.pool.idle.lock()
+            && idle.len() < SqlitePool::MAX_IDLE
+        {
+            idle.push(conn);
+        }
+    }
+}
+
 /// SQLite 用户与会话存储。
 #[derive(Clone)]
 pub struct AuthService {
-    pub(crate) database_path: Arc<PathBuf>,
+    pool: SqlitePool,
+    pub(crate) engagement_version: Arc<AtomicU64>,
     dummy_password_hash: Arc<String>,
     session_ttl: Duration,
     login_throttle: Arc<tokio::sync::Mutex<LoginThrottle>>,
@@ -47,6 +119,27 @@ struct LoginThrottle {
 }
 
 impl AuthService {
+    pub fn engagement_version(&self) -> u64 {
+        self.engagement_version.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn with_connection<T, F>(&self, task_name: &'static str, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    {
+        let pool = self.pool.clone();
+        let permit = pool.permits.clone().acquire_owned().await?;
+        tokio::task::spawn_blocking(move || {
+            // 请求取消后，许可仍由实际执行 SQL 的任务持有。
+            let _permit = permit;
+            let mut connection = pool.checkout()?;
+            f(&mut connection)
+        })
+        .await
+        .with_context(|| format!("{task_name}任务异常退出"))?
+    }
+
     /// 初始化数据库结构，并在尚无该账号时写入初始用户。
     pub async fn initialize(
         database_path: PathBuf,
@@ -73,7 +166,8 @@ impl AuthService {
         .context("初始化用户数据库任务异常退出")??;
 
         Ok(Self {
-            database_path: Arc::new(database_path),
+            pool: SqlitePool::new(database_path),
+            engagement_version: Arc::new(AtomicU64::new(1)),
             // 用户不存在时仍执行一次等价的密码校验，减少账号枚举的时序差异。
             dummy_password_hash: Arc::new(generate_hash("bobo-learning-invalid-user")),
             session_ttl,
@@ -88,13 +182,12 @@ impl AuthService {
         if let Some(next_attempt_at) = throttle.next_attempt_at {
             tokio::time::sleep_until(next_attempt_at.into()).await;
         }
-        let database_path = self.database_path.clone();
         let dummy_password_hash = self.dummy_password_hash.clone();
         let ttl_seconds =
             i64::try_from(self.session_ttl.as_secs()).context("用户会话有效期超出支持范围")?;
-        let result = tokio::task::spawn_blocking(move || {
-            let mut connection = open_connection(&database_path)?;
-            let row = connection
+        let result = self
+            .with_connection("用户登录", move |connection| {
+                let row = connection
                 .query_row(
                     "SELECT id, username, password_hash, COALESCE(NULLIF(nickname, ''), username)
                      FROM users
@@ -112,35 +205,35 @@ impl AuthService {
                 .optional()
                 .context("读取用户失败")?;
 
-            let password_hash = row
-                .as_ref()
-                .map(|(_, _, hash, _)| hash.as_str())
-                .unwrap_or(dummy_password_hash.as_str());
-            if verify_password(password, password_hash).is_err() || row.is_none() {
-                return Ok(None);
-            }
+                let password_hash = row
+                    .as_ref()
+                    .map(|(_, _, hash, _)| hash.as_str())
+                    .unwrap_or(dummy_password_hash.as_str());
+                if verify_password(password, password_hash).is_err() || row.is_none() {
+                    return Ok(None);
+                }
 
-            let (user_id, username, _, nickname) = row.expect("用户已校验存在");
-            let now = unix_timestamp()?;
-            let expires_at = now
-                .checked_add(ttl_seconds)
-                .context("用户会话过期时间溢出")?;
-            let token = generate_session_token();
-            let token_hash = hash_session_token(&token);
-            let transaction = connection.transaction().context("创建登录事务失败")?;
-            transaction
-                .execute("DELETE FROM sessions WHERE expires_at <= ?1", [now])
-                .context("清理过期会话失败")?;
-            transaction
-                .execute(
-                    "INSERT INTO sessions(token_hash, user_id, created_at, expires_at)
+                let (user_id, username, _, nickname) = row.expect("用户已校验存在");
+                let now = unix_timestamp()?;
+                let expires_at = now
+                    .checked_add(ttl_seconds)
+                    .context("用户会话过期时间溢出")?;
+                let token = generate_session_token();
+                let token_hash = hash_session_token(&token);
+                let transaction = connection.transaction().context("创建登录事务失败")?;
+                transaction
+                    .execute("DELETE FROM sessions WHERE expires_at <= ?1", [now])
+                    .context("清理过期会话失败")?;
+                transaction
+                    .execute(
+                        "INSERT INTO sessions(token_hash, user_id, created_at, expires_at)
                      VALUES (?1, ?2, ?3, ?4)",
-                    params![token_hash.as_slice(), user_id, now, expires_at],
-                )
-                .context("写入用户会话失败")?;
-            transaction
-                .execute(
-                    "DELETE FROM sessions
+                        params![token_hash.as_slice(), user_id, now, expires_at],
+                    )
+                    .context("写入用户会话失败")?;
+                transaction
+                    .execute(
+                        "DELETE FROM sessions
                      WHERE user_id = ?1
                        AND token_hash NOT IN (
                          SELECT token_hash FROM sessions
@@ -148,23 +241,22 @@ impl AuthService {
                          ORDER BY created_at DESC, rowid DESC
                          LIMIT ?2
                        )",
-                    params![user_id, MAX_ACTIVE_SESSIONS_PER_USER],
-                )
-                .context("整理用户会话失败")?;
-            transaction.commit().context("提交登录事务失败")?;
+                        params![user_id, MAX_ACTIVE_SESSIONS_PER_USER],
+                    )
+                    .context("整理用户会话失败")?;
+                transaction.commit().context("提交登录事务失败")?;
 
-            Ok(Some(AuthSession {
-                token,
-                user: AuthenticatedUser {
-                    id: user_id,
-                    username,
-                    nickname,
-                },
-                expires_at,
-            }))
-        })
-        .await
-        .context("用户登录任务异常退出")?;
+                Ok(Some(AuthSession {
+                    token,
+                    user: AuthenticatedUser {
+                        id: user_id,
+                        username,
+                        nickname,
+                    },
+                    expires_at,
+                }))
+            })
+            .await;
         match result {
             Ok(Some(_)) => {
                 throttle.consecutive_failures = 0;
@@ -189,9 +281,7 @@ impl AuthService {
         if token.is_empty() || token.len() > 160 {
             return Ok(None);
         }
-        let database_path = self.database_path.clone();
-        tokio::task::spawn_blocking(move || {
-            let connection = open_connection(&database_path)?;
+        self.with_connection("用户会话校验", move |connection| {
             let now = unix_timestamp()?;
             let token_hash = hash_session_token(&token);
             let user = connection
@@ -216,7 +306,6 @@ impl AuthService {
             Ok(user)
         })
         .await
-        .context("用户会话校验任务异常退出")?
     }
 
     /// 只修改当前用户的展示昵称，登录账号与会话保持不变。
@@ -232,9 +321,7 @@ impl AuthService {
         {
             bail!("昵称需要 1–24 个字符，不能包含换行或控制字符");
         }
-        let database_path = self.database_path.clone();
-        tokio::task::spawn_blocking(move || {
-            let connection = open_connection(&database_path)?;
+        self.with_connection("更新昵称", move |connection| {
             connection
                 .query_row(
                     "UPDATE users SET nickname = ?1 WHERE id = ?2 AND enabled = 1
@@ -252,7 +339,6 @@ impl AuthService {
                 .context("保存用户昵称失败")
         })
         .await
-        .context("更新昵称任务异常退出")?
     }
 
     /// 吊销指定会话。
@@ -260,9 +346,7 @@ impl AuthService {
         if token.is_empty() || token.len() > 160 {
             return Ok(());
         }
-        let database_path = self.database_path.clone();
-        tokio::task::spawn_blocking(move || {
-            let connection = open_connection(&database_path)?;
+        self.with_connection("退出登录", move |connection| {
             let token_hash = hash_session_token(&token);
             connection
                 .execute(
@@ -273,20 +357,16 @@ impl AuthService {
             Ok(())
         })
         .await
-        .context("退出登录任务异常退出")?
     }
 
     /// 验证数据库可读，用于健康检查。
     pub async fn health_check(&self) -> Result<()> {
-        let database_path = self.database_path.clone();
-        tokio::task::spawn_blocking(move || {
-            let connection = open_connection(&database_path)?;
+        self.with_connection("用户数据库健康检查", move |connection| {
             connection
-                .query_row("SELECT 1", [], |_| Ok(()))
+                .query_row("SELECT EXISTS(SELECT 1 FROM users LIMIT 1)", [], |_| Ok(()))
                 .context("用户数据库健康检查失败")
         })
         .await
-        .context("用户数据库健康检查任务异常退出")?
     }
 
     pub fn session_ttl(&self) -> Duration {
@@ -313,7 +393,8 @@ impl AuthService {
             )
             .expect("测试会话应创建成功");
         Self {
-            database_path: Arc::new(database_path),
+            pool: SqlitePool::new(database_path),
+            engagement_version: Arc::new(AtomicU64::new(1)),
             dummy_password_hash: Arc::new(generate_hash("invalid")),
             session_ttl: Duration::from_secs(3600),
             login_throttle: Arc::new(tokio::sync::Mutex::new(LoginThrottle::default())),
@@ -327,6 +408,9 @@ fn initialize_database(path: &Path, username: &str, password: &str) -> Result<()
             .with_context(|| format!("无法创建数据库目录：{}", parent.display()))?;
     }
     let mut connection = open_connection(path)?;
+    connection
+        .pragma_update(None, "journal_mode", "WAL")
+        .context("启用 SQLite WAL 失败")?;
     let transaction = connection.transaction().context("创建数据库迁移事务失败")?;
     let version: i64 = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version > DATABASE_VERSION {
@@ -416,9 +500,6 @@ pub(crate) fn open_connection(path: &Path) -> Result<Connection> {
         .pragma_update(None, "foreign_keys", "ON")
         .context("启用 SQLite 外键失败")?;
     connection
-        .pragma_update(None, "journal_mode", "WAL")
-        .context("启用 SQLite WAL 失败")?;
-    connection
         .pragma_update(None, "synchronous", "NORMAL")
         .context("设置 SQLite synchronous 失败")?;
     Ok(connection)
@@ -450,6 +531,58 @@ pub(crate) fn unix_timestamp() -> Result<i64> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn 健康检查要求连接可读用户表() {
+        let root = tempdir().unwrap();
+        let mut auth = AuthService::for_tests(root.path().join("auth.db"));
+        auth.health_check().await.unwrap();
+        auth.pool = SqlitePool::new(root.path().join("empty.db"));
+        let error = auth.health_check().await.unwrap_err();
+        let detail = format!("{error:#}");
+        assert!(detail.contains("no such table: users"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn 连接复用且未提交事务丢弃并回滚() {
+        let root = tempdir().unwrap();
+        let auth = AuthService::for_tests(root.path().join("auth.db"));
+        auth.with_connection("设置连接标记", |db| {
+            db.pragma_update(None, "cache_size", 777)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(auth.pool.idle.lock().unwrap().len(), 1);
+        auth.with_connection("检查复用", |db| {
+            let size: i64 = db.pragma_query_value(None, "cache_size", |row| row.get(0))?;
+            assert_eq!(size, 777);
+            db.execute_batch("BEGIN; UPDATE users SET enabled=0")?;
+            assert!(!db.is_autocommit());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(auth.pool.idle.lock().unwrap().is_empty());
+        assert!(
+            auth.authenticate(TEST_SESSION_TOKEN.into())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        auth.with_connection("禁用账号", |db| {
+            db.execute("UPDATE users SET enabled=0", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(
+            auth.authenticate(TEST_SESSION_TOKEN.into())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[tokio::test]
     async fn 收藏聚合索引升级保留昵称收藏评论与登录会话() {

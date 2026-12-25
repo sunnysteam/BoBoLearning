@@ -172,4 +172,63 @@ void main() {
       ),
     );
   });
+
+  test('条件拉取携带 If-None-Match 命中 304 跳过解析，200 无 ETag 清空标签', () async {
+    var step = 0;
+    final sentIfNoneMatch = <String?>[];
+    final client = MockClient((request) async {
+      sentIfNoneMatch.add(request.headers['If-None-Match']);
+      step += 1;
+      if (step == 1) {
+        return http.Response.bytes(
+          utf8.encode('''
+            {"items":[
+              {"id":"2","title":"C.mp4","fileName":"C.mp4","kind":"video","sizeBytes":30,"modifiedAt":40,"favoriteCount":1,"commentCount":2,"thumbnailUrl":"/thumb/2","contentUrl":"/content/2"},
+              {"id":"1","title":"A.mp4","fileName":"A.mp4","kind":"video","sizeBytes":10,"modifiedAt":20,"favoriteCount":0,"commentCount":0,"thumbnailUrl":"/thumb/1","contentUrl":"/content/1"}
+            ]}
+          '''),
+          200,
+          headers: {
+            'content-type': 'application/json; charset=utf-8',
+            'etag': 'W/"cloud-video-1-1"',
+          },
+        );
+      }
+      if (step == 2) {
+        return http.Response('', 304, headers: {'etag': 'W/"cloud-video-1-1"'});
+      }
+      return http.Response.bytes(
+        utf8.encode('{"items":[]}'),
+        200,
+        headers: {'content-type': 'application/json; charset=utf-8'},
+      );
+    });
+    final config = AppConfig.fromApiServerUrl('https://example.test/');
+    final repository = CloudMediaRepositoryImpl(
+      apiService: CloudMediaApiService(client: client, apiBaseUri: config.apiBaseUri),
+      config: config,
+    );
+
+    final first = await repository.fetchMediaConditional(CloudMediaKind.video);
+    expect(first.notModified, isFalse);
+    expect(first.etag, 'W/"cloud-video-1-1"');
+    expect(first.items!.map((item) => item.fileName), ['C.mp4', 'A.mp4']);
+
+    final second = await repository.fetchMediaConditional(
+      CloudMediaKind.video,
+      ifNoneMatch: first.etag,
+    );
+    expect(second.notModified, isTrue);
+    expect(second.items, isNull);
+    expect(second.etag, 'W/"cloud-video-1-1"');
+
+    final third = await repository.fetchMediaConditional(
+      CloudMediaKind.video,
+      ifNoneMatch: second.etag,
+    );
+    expect(third.notModified, isFalse);
+    expect(third.items, isEmpty);
+    expect(third.etag, isNull);
+    expect(sentIfNoneMatch, [null, 'W/"cloud-video-1-1"', 'W/"cloud-video-1-1"']);
+  });
 }

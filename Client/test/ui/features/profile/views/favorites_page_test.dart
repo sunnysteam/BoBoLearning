@@ -1,14 +1,21 @@
+import 'dart:async';
 import 'dart:convert';
 
+import 'package:bobo_learning/config/app_config.dart';
+import 'package:bobo_learning/data/services/comments_api_service.dart';
 import 'package:bobo_learning/domain/models/cloud_media_item.dart';
 import 'package:bobo_learning/domain/models/favorite_item.dart';
 import 'package:bobo_learning/ui/features/cloud/services/cloud_video_item.dart';
 import 'package:bobo_learning/ui/features/cloud/views/photo_viewer_page.dart';
+import 'package:bobo_learning/ui/features/comments/view_models/comments_view_model.dart';
+import 'package:bobo_learning/ui/features/comments/widgets/comments_scope.dart';
 import 'package:bobo_learning/ui/features/player/view_models/player_view_model.dart';
 import 'package:bobo_learning/ui/features/player/views/player_page.dart';
 import 'package:bobo_learning/ui/features/profile/views/favorites_page.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 
 import '../../../../support/favorites_harness.dart';
 
@@ -177,4 +184,82 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   }
+
+  testWidgets('收藏页切账号后旧异步打开不写入评论计数，也不误标内容不可用', (tester) async {
+    final h = FavoritesHarness();
+    final gate = Completer<List<CloudMediaItem>>();
+    h.repository.cloudMediaGate = gate;
+    h.records.add(FavoritesHarness.record('cloud_video', 'quark', '1'));
+    final comments = CommentsViewModel(
+      api: CommentsApiService(
+        config: AppConfig(apiBaseUri: Uri.parse('https://service.test/api/v1/')),
+        client: MockClient((_) async => http.Response('{"total":0,"items":[]}', 200)),
+      ),
+    )..setAccount(1);
+    addTearDown(comments.dispose);
+
+    await tester.pumpWidget(CommentsScope(viewModel: comments, child: h.wrap(const FavoritesPage())));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('收藏分类-cloud_video')));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('收藏内容-quark-1')));
+    await tester.pump();
+
+    // 在异步请求完成前切换账号。
+    h.model.setAccount(2);
+    comments.setAccount(2);
+    gate.complete([FavoriteTestRepository.media('1', CloudMediaKind.video, commentCount: 9)]);
+    await tester.pumpAndSettle();
+
+    final ref = const FavoriteRef(
+      category: FavoriteCategory.cloudVideo,
+      source: 'quark',
+      mediaId: '1',
+    );
+    expect(comments.thread(ref).total, isNull);
+    expect(find.byType(PlayerPage), findsNothing);
+    expect(find.text('内容不可用'), findsNothing);
+  });
+
+  testWidgets('收藏页打开云端视频仅对当前索引前后 2 条预填评论总数', (tester) async {
+    final h = FavoritesHarness();
+    final ids = [for (var i = 0; i < 8; i += 1) '$i'];
+    h.records.addAll([for (final id in ids) FavoritesHarness.record('cloud_video', 'quark', id)]);
+    h.repository.customCloudItems = [
+      for (var i = 0; i < ids.length; i += 1)
+        FavoriteTestRepository.media(ids[i], CloudMediaKind.video, commentCount: i + 1),
+    ];
+    final comments = CommentsViewModel(
+      api: CommentsApiService(
+        config: AppConfig(apiBaseUri: Uri.parse('https://service.test/api/v1/')),
+        client: MockClient((_) async => http.Response('{"total":0,"items":[]}', 200)),
+      ),
+    )..setAccount(1);
+    addTearDown(comments.dispose);
+
+    await tester.pumpWidget(CommentsScope(viewModel: comments, child: h.wrap(const FavoritesPage())));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('收藏分类-cloud_video')));
+    await tester.pumpAndSettle();
+
+    // 打开索引 3（媒体 3），应仅预填索引 1..5，索引 0 与 6..7 不提前写入。
+    await tester.tap(find.byKey(const Key('收藏内容-quark-3')));
+    await tester.pumpAndSettle();
+
+    for (var i = 0; i < ids.length; i += 1) {
+      final ref = FavoriteRef(
+        category: FavoriteCategory.cloudVideo,
+        source: 'quark',
+        mediaId: ids[i],
+      );
+      if (i >= 1 && i <= 5) {
+        expect(comments.thread(ref).total, i + 1, reason: '邻域条目 $i 应预填评论总数');
+      } else {
+        expect(comments.thread(ref).total, isNull, reason: '远端条目 $i 不应提前预填');
+      }
+    }
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpAndSettle();
+  });
 }

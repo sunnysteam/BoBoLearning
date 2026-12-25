@@ -1,6 +1,6 @@
-mod cloud_filename;
+pub(crate) mod cloud_filename;
 
-use std::{cmp::Reverse, path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 
 use axum::{
     Extension, Json, Router,
@@ -10,20 +10,22 @@ use axum::{
         HeaderMap, HeaderName, HeaderValue, Method, StatusCode,
         header::{
             ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH,
-            CONTENT_RANGE, CONTENT_TYPE, COOKIE, ETAG, LAST_MODIFIED, RANGE, SET_COOKIE,
-            WWW_AUTHENTICATE,
+            CONTENT_RANGE, CONTENT_TYPE, COOKIE, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH,
+            LAST_MODIFIED, RANGE, SET_COOKIE, VARY, WWW_AUTHENTICATE,
         },
     },
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
-    routing::{any, get, post},
+    routing::{MethodRouter, any, get, post},
 };
 use serde::{Deserialize, Serialize};
 use tower::ServiceExt;
 use tower_http::{cors::CorsLayer, services::ServeFile};
 
 use crate::auth::{AuthService, AuthenticatedUser};
-use crate::cloud::{CloudContentResponse, CloudMediaKind, CloudSource, CloudSourceError};
+use crate::cloud::{
+    CloudContentResponse, CloudMediaKind, CloudSource, CloudSourceError, ConditionalHeaders,
+};
 use crate::discovery::{CatalogStore, VideoEntry};
 use crate::favorites::{FavoriteCategory, FavoriteRecord};
 use crate::hls::HlsManager;
@@ -65,17 +67,17 @@ struct VideoResponse {
 }
 
 #[derive(Serialize)]
-struct CloudMediaListResponse {
-    items: Vec<CloudMediaResponse>,
+struct CloudMediaListResponse<'a> {
+    items: Vec<CloudMediaResponse<'a>>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct CloudMediaResponse {
+struct CloudMediaResponse<'a> {
     source: &'static str,
-    id: String,
-    title: String,
-    file_name: String,
+    id: &'a str,
+    title: &'a str,
+    file_name: &'a str,
     kind: &'static str,
     size_bytes: i64,
     modified_at: i64,
@@ -185,14 +187,28 @@ pub(crate) struct RequestSession {
 /// 构建独立的媒体 API 路由。
 pub fn build_router(state: AppState) -> Router {
     let cors_origins = state.cors_origins.clone();
+    // Axum 的方法路由会给空体补 Content-Length: 0，待 GET/HEAD 处理完再清理。
+    let cloud_route = |route: MethodRouter<AppState>| {
+        tower::util::MapResponse::new(route.with_state(state.clone()), |mut response: Response| {
+            if response.status() == StatusCode::NOT_MODIFIED {
+                for name in [CONTENT_LENGTH, CONTENT_TYPE, CONTENT_RANGE, ACCEPT_RANGES] {
+                    response.headers_mut().remove(name);
+                }
+            }
+            response
+        })
+    };
     let protected_api = Router::new()
         .route("/videos", get(list_videos))
         .route("/videos/{id}/cover", get(serve_cover))
         .route("/videos/{id}/stream", get(serve_stream))
         .route("/videos/{id}/hls/{version}/{file}", get(serve_hls_asset))
-        .route("/cloud/videos", get(list_cloud_videos))
-        .route("/cloud/photos", get(list_cloud_photos))
-        .route("/cloud/media/{id}/thumbnail", get(serve_cloud_thumbnail))
+        .route_service("/cloud/videos", cloud_route(get(list_cloud_videos)))
+        .route_service("/cloud/photos", cloud_route(get(list_cloud_photos)))
+        .route_service(
+            "/cloud/media/{id}/thumbnail",
+            cloud_route(get(serve_cloud_thumbnail)),
+        )
         .route("/cloud/media/{id}/content", get(serve_cloud_content))
         .route("/cloud/media/{id}/direct", get(serve_cloud_direct))
         .route(
@@ -226,8 +242,21 @@ pub fn build_router(state: AppState) -> Router {
         .allow_origin(cors_origins)
         .allow_credentials(true)
         .allow_methods([Method::GET, Method::HEAD, Method::POST])
-        .allow_headers([RANGE, AUTHORIZATION, CONTENT_TYPE])
-        .expose_headers([ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE]);
+        .allow_headers([
+            RANGE,
+            AUTHORIZATION,
+            CONTENT_TYPE,
+            IF_NONE_MATCH,
+            IF_MODIFIED_SINCE,
+        ])
+        .expose_headers([
+            ACCEPT_RANGES,
+            CONTENT_LENGTH,
+            CONTENT_RANGE,
+            CONTENT_TYPE,
+            ETAG,
+            LAST_MODIFIED,
+        ]);
 
     Router::new()
         .route("/healthz", get(health))
@@ -625,77 +654,139 @@ async fn list_videos(State(state): State<AppState>) -> Json<VideoListResponse> {
     Json(VideoListResponse { items })
 }
 
-async fn list_cloud_videos(State(state): State<AppState>) -> Response {
-    list_cloud_media(state, CloudMediaKind::Video).await
+async fn list_cloud_videos(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    list_cloud_media(state, CloudMediaKind::Video, &headers).await
 }
 
-async fn list_cloud_photos(State(state): State<AppState>) -> Response {
-    list_cloud_media(state, CloudMediaKind::Photo).await
+async fn list_cloud_photos(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    list_cloud_media(state, CloudMediaKind::Photo, &headers).await
 }
 
-async fn list_cloud_media(state: AppState, kind: CloudMediaKind) -> Response {
+fn if_none_match_matches(header_value: &str, current_etag: &str) -> bool {
+    let value = header_value.trim();
+    if value == "*" {
+        return true;
+    }
+    let opaque = current_etag.strip_prefix("W/").unwrap_or(current_etag);
+    let mut quoted = false;
+    value
+        .split(|ch| {
+            if ch == '"' {
+                quoted = !quoted;
+            }
+            ch == ',' && !quoted
+        })
+        .any(|tag| {
+            let tag = tag.trim();
+            tag.strip_prefix("W/").unwrap_or(tag) == opaque
+        })
+}
+
+fn cloud_list_response(response: impl IntoResponse, etag: Option<String>) -> Response {
+    let mut response = response.into_response();
+    response
+        .headers_mut()
+        .append(VARY, HeaderValue::from_static("Authorization, Cookie"));
+    match etag {
+        Some(tag) => (
+            [(ETAG, tag), (CACHE_CONTROL, "private, no-cache".into())],
+            response,
+        )
+            .into_response(),
+        None => ([(CACHE_CONTROL, "no-store")], response).into_response(),
+    }
+}
+
+async fn list_cloud_media(state: AppState, kind: CloudMediaKind, headers: &HeaderMap) -> Response {
     let Some(cloud) = state.cloud else {
         return cloud_disabled();
     };
     let supports_direct = cloud.supports_safe_direct();
     let supports_edge = cloud.supports_edge_direct();
     let supports_android_direct = cloud.supports_android_direct();
-    match cloud.list_media(kind).await {
-        Ok(entries) => {
-            let source = cloud_source_key(&cloud);
-            let category = match kind {
-                CloudMediaKind::Video => FavoriteCategory::CloudVideo,
-                CloudMediaKind::Photo => FavoriteCategory::CloudPhoto,
-            };
-            let engagement = match state.auth.media_engagement_counts(category, source).await {
-                Ok(counts) => counts,
-                Err(error) => {
-                    warn!("读取云端媒体互动计数失败，将显示为 0：{error:#}");
-                    Default::default()
-                }
-            };
-            let mut items: Vec<_> = entries
-                .into_iter()
-                .map(|entry| {
-                    let id = entry.id;
-                    let counts = engagement.get(&id).copied().unwrap_or_default();
-                    let content_url = format!("/api/v1/cloud/media/{id}/content");
-                    CloudMediaResponse {
-                        source,
-                        id: id.clone(),
-                        file_name: cloud_filename::display_name(entry.kind, &entry.file_name),
-                        title: entry.file_name,
-                        kind: entry.kind.as_str(),
-                        size_bytes: entry.size_bytes,
-                        modified_at: entry.modified_at,
-                        favorite_count: counts.favorite_count,
-                        comment_count: counts.comment_count,
-                        thumbnail_url: format!("/api/v1/cloud/media/{id}/thumbnail"),
-                        direct_content_url: if supports_direct {
-                            format!("/api/v1/cloud/media/{id}/direct")
-                        } else {
-                            content_url.clone()
-                        },
-                        edge_content_url: supports_edge
-                            .then(|| format!("/api/v1/cloud/media/{id}/direct")),
-                        android_direct_lease_url: supports_android_direct
-                            .then(|| format!("/api/v1/cloud/media/{id}/android-direct-lease")),
-                        content_url,
-                    }
-                })
-                .collect();
-            // 与已安装的客户端保持相同排序，每个条目只计算一次小写名称。
-            items.sort_by_cached_key(|item| {
-                Reverse((item.file_name.to_lowercase(), item.file_name.clone()))
-            });
-            let mut response = Json(CloudMediaListResponse { items }).into_response();
-            response
-                .headers_mut()
-                .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            response
-        }
-        Err(error) => cloud_error_response(error),
+    let (nonce, snapshot) = match cloud.catalog_snapshot().await {
+        Ok(value) => value,
+        Err(error) => return cloud_error_response(error),
+    };
+    let mut before = state.auth.engagement_version();
+    let make_tag = |version| {
+        format!(
+            r#"W/"cloud-{}-{nonce}-{}-{version}-{}-{}""#,
+            kind.as_str(),
+            snapshot.generation,
+            u8::from(supports_edge),
+            u8::from(supports_android_direct)
+        )
+    };
+    let mut tag = make_tag(before);
+    if headers
+        .get_all(IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|value| if_none_match_matches(value, &tag))
+    {
+        return cloud_list_response(StatusCode::NOT_MODIFIED, Some(tag));
     }
+
+    let source = cloud_source_key(&cloud);
+    let (category, entries) = match kind {
+        CloudMediaKind::Video => (FavoriteCategory::CloudVideo, &snapshot.videos),
+        CloudMediaKind::Photo => (FavoriteCategory::CloudPhoto, &snapshot.photos),
+    };
+    // 互动数据只由本服务写入。与写入交错时最多重读一次，仍不稳定则不缓存。
+    let mut retried = false;
+    let (engagement, etag) = loop {
+        match state.auth.media_engagement_counts(category, source).await {
+            Ok(counts) if state.auth.engagement_version() == before => break (counts, Some(tag)),
+            Ok(counts) if retried => break (counts, None),
+            Ok(_) => {
+                retried = true;
+                before = state.auth.engagement_version();
+                tag = make_tag(before);
+            }
+            Err(error) => {
+                warn!("读取云端媒体互动计数失败，将显示为 0：{error:#}");
+                break (Default::default(), None);
+            }
+        }
+    };
+    let items = entries
+        .iter()
+        .map(|prepared| {
+            let entry = &prepared.item;
+            let id = entry.id.as_str();
+            let counts = engagement.get(id).copied().unwrap_or_default();
+            let content_url = format!("/api/v1/cloud/media/{id}/content");
+            CloudMediaResponse {
+                source,
+                id,
+                file_name: &prepared.display_name,
+                title: &entry.file_name,
+                kind: entry.kind.as_str(),
+                size_bytes: entry.size_bytes,
+                modified_at: entry.modified_at,
+                favorite_count: counts.favorite_count,
+                comment_count: counts.comment_count,
+                thumbnail_url: format!("/api/v1/cloud/media/{id}/thumbnail"),
+                direct_content_url: if supports_direct {
+                    format!("/api/v1/cloud/media/{id}/direct")
+                } else {
+                    content_url.clone()
+                },
+                edge_content_url: supports_edge.then(|| format!("/api/v1/cloud/media/{id}/direct")),
+                android_direct_lease_url: supports_android_direct
+                    .then(|| format!("/api/v1/cloud/media/{id}/android-direct-lease")),
+                content_url,
+            }
+        })
+        .collect();
+    cloud_list_response(Json(CloudMediaListResponse { items }), etag)
+}
+
+fn conditional_header(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
+    let value = headers.get(name)?;
+    let text = value.to_str().ok()?;
+    (text.len() <= 512 && !text.contains('\t')).then_some(text)
 }
 
 async fn serve_cloud_thumbnail(
@@ -707,7 +798,17 @@ async fn serve_cloud_thumbnail(
         return cloud_disabled();
     };
     let method = to_reqwest_method(request.method());
-    match cloud.proxy_thumbnail(&id, method).await {
+    let headers = request.headers();
+    let if_none_match = conditional_header(headers, IF_NONE_MATCH);
+    let conditional = ConditionalHeaders {
+        if_none_match,
+        if_modified_since: if headers.contains_key(IF_NONE_MATCH) && if_none_match.is_none() {
+            None
+        } else {
+            conditional_header(headers, IF_MODIFIED_SINCE)
+        },
+    };
+    match cloud.proxy_thumbnail(&id, method, conditional).await {
         Ok(upstream) => proxy_cloud_response(upstream, "private, max-age=3600"),
         Err(error) => cloud_error_response(error),
     }
@@ -852,28 +953,29 @@ fn to_reqwest_method(method: &Method) -> reqwest::Method {
 
 fn proxy_cloud_response(upstream: reqwest::Response, cache_control: &'static str) -> Response {
     let status = upstream.status();
-    let headers = upstream.headers().clone();
-    let mut response = Response::new(Body::from_stream(upstream.bytes_stream()));
+    let mut response = Response::new(Body::empty());
     *response.status_mut() = status;
-    for name in [
-        CONTENT_TYPE,
-        CONTENT_LENGTH,
-        CONTENT_RANGE,
-        ACCEPT_RANGES,
-        ETAG,
-        LAST_MODIFIED,
-    ] {
-        if let Some(value) = headers.get(&name) {
-            response.headers_mut().insert(name, value.clone());
+    let headers = response.headers_mut();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    headers.append(VARY, HeaderValue::from_static("Authorization, Cookie"));
+    for name in [ETAG, LAST_MODIFIED] {
+        if let Some(value) = upstream.headers().get(&name) {
+            headers.insert(name, value.clone());
         }
     }
-    response
-        .headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
-    response.headers_mut().insert(
+    if status == StatusCode::NOT_MODIFIED {
+        return response;
+    }
+    for name in [CONTENT_TYPE, CONTENT_LENGTH, CONTENT_RANGE, ACCEPT_RANGES] {
+        if let Some(value) = upstream.headers().get(&name) {
+            headers.insert(name, value.clone());
+        }
+    }
+    headers.insert(
         HeaderName::from_static("x-accel-buffering"),
         HeaderValue::from_static("no"),
     );
+    *response.body_mut() = Body::from_stream(upstream.bytes_stream());
     response
 }
 
@@ -1155,7 +1257,7 @@ pub(crate) fn error_response(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs;
 
     use axum::{
@@ -1309,7 +1411,7 @@ mod tests {
         }
     }
 
-    fn test_app_with_cloud(cloud: Option<CloudSource>) -> (TempDir, Router, String) {
+    pub(crate) fn test_app_with_cloud(cloud: Option<CloudSource>) -> (TempDir, Router, String) {
         let root = tempdir().expect("临时目录应创建成功");
         test_app_in(root, cloud)
     }
@@ -1604,6 +1706,121 @@ mod tests {
         );
     }
 
+    pub(crate) fn assert_cloud_cache(response: &Response, policy: &str) {
+        assert_eq!(response.headers()[CACHE_CONTROL], policy);
+        let vary = response
+            .headers()
+            .get_all(VARY)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect::<Vec<_>>()
+            .join(",")
+            .to_lowercase();
+        for name in ["authorization", "cookie", "origin"] {
+            assert!(vary.split(',').any(|v| v.trim() == name), "{vary}");
+        }
+    }
+
+    #[test]
+    fn 条件标签弱比较保留引号内逗号且过滤非法缩略图头() {
+        assert!(if_none_match_matches(r#""old", W/"a,b" "#, r#""a,b""#));
+        assert!(!if_none_match_matches(r#"W/"a,b", "c""#, r#""b""#));
+        assert!(!if_none_match_matches(r#""ABC""#, r#"W/"abc""#));
+        let mut headers = HeaderMap::new();
+        for value in [&b"a\tb"[..], &[0x80], &[b'x'; 513]] {
+            headers.insert(IF_NONE_MATCH, HeaderValue::from_bytes(value).unwrap());
+            assert_eq!(conditional_header(&headers, IF_NONE_MATCH), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn 云端视频和照片列表的_get_与_head_命中后只保留缓存头() {
+        let cloud = crate::quark::QuarkCloud::with_cached_items_for_tests(vec![]).await;
+        let (_root, app, _) = test_app_with_cloud(Some(CloudSource::Quark(cloud)));
+        for path in ["/api/v1/cloud/videos", "/api/v1/cloud/photos"] {
+            let initial = app
+                .clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(initial.status(), StatusCode::OK);
+            let tag = &initial.headers()[ETAG];
+            for method in [Method::GET, Method::HEAD] {
+                let request = Request::builder()
+                    .method(method.clone())
+                    .uri(path)
+                    .header(IF_NONE_MATCH, tag)
+                    .body(Body::empty())
+                    .unwrap();
+                let hit = app.clone().oneshot(request).await.unwrap();
+                assert_eq!(hit.status(), StatusCode::NOT_MODIFIED);
+                assert_eq!(hit.headers()[ETAG], tag);
+                assert_cloud_cache(&hit, "private, no-cache");
+                for name in [CONTENT_LENGTH, CONTENT_TYPE, CONTENT_RANGE, ACCEPT_RANGES] {
+                    assert!(
+                        !hit.headers().contains_key(&name),
+                        "{method} {path} 含 {name}"
+                    );
+                }
+                assert!(
+                    hit.into_body()
+                        .collect()
+                        .await
+                        .unwrap()
+                        .to_bytes()
+                        .is_empty()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn 云端列表条件命中空体且重启后旧标签失效() {
+        let mut previous = String::new();
+        for _ in 0..2 {
+            let cloud = crate::quark::QuarkCloud::with_cached_items_for_tests(vec![]).await;
+            let (_root, app, _) = test_app_with_cloud(Some(CloudSource::Quark(cloud)));
+            let request = |tag: &str| {
+                Request::builder()
+                    .uri("/api/v1/cloud/videos")
+                    .header(IF_NONE_MATCH, tag)
+                    .body(Body::empty())
+                    .unwrap()
+            };
+            let response = app.clone().oneshot(request(&previous)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_cloud_cache(&response, "private, no-cache");
+            let tag = response.headers()[ETAG].to_str().unwrap();
+            let nonce = tag
+                .strip_prefix("W/\"cloud-video-")
+                .unwrap()
+                .strip_suffix("-1-1-0-1\"")
+                .unwrap();
+            assert_eq!(nonce.len(), 16);
+            assert!(nonce.bytes().all(|c| c.is_ascii_hexdigit()));
+            assert_ne!(tag, previous);
+            for value in [
+                tag.to_owned(),
+                format!("\"a,b\",  {} , \"later\"", &tag[2..]),
+                "*".into(),
+            ] {
+                let hit = app.clone().oneshot(request(&value)).await.unwrap();
+                assert_eq!(hit.status(), StatusCode::NOT_MODIFIED);
+                assert_eq!(hit.headers()[ETAG], tag);
+                assert_cloud_cache(&hit, "private, no-cache");
+                assert!(
+                    hit.into_body()
+                        .collect()
+                        .await
+                        .unwrap()
+                        .to_bytes()
+                        .is_empty()
+                );
+            }
+            previous = tag.to_owned();
+        }
+    }
+
     #[tokio::test]
     async fn 微信与手机媒体按文件名时间混排且保留网盘原名和资源标识() {
         use CloudMediaKind::{Photo, Video};
@@ -1690,20 +1907,36 @@ mod tests {
         .await;
         let (root, app, _) = test_app_with_cloud(Some(CloudSource::Quark(cloud)));
 
-        for payload in [
+        let list = |tag: &str| {
+            Request::builder()
+                .uri("/api/v1/cloud/videos")
+                .header(IF_NONE_MATCH, tag)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let mut tag = app
+            .clone()
+            .oneshot(list("\"unknown\""))
+            .await
+            .unwrap()
+            .headers()[ETAG]
+            .clone();
+        let favorite = |enabled| {
             serde_json::json!({
-                "category":"cloud_video",
-                "source":"quark",
-                "mediaId":"video",
-                "isFavorite":true
-            }),
-            serde_json::json!({
-                "category":"cloud_video",
-                "source":"quark",
-                "mediaId":"video",
-                "content":"一起看",
-                "requestId":"cloud-count-comment"
-            }),
+                "category":"cloud_video", "source":"quark", "mediaId":"video", "isFavorite":enabled
+            })
+        };
+        let comment = serde_json::json!({
+            "category":"cloud_video", "source":"quark", "mediaId":"video", "content":"一起看", "requestId":"cloud-count-comment"
+        });
+        for (payload, expected) in [
+            (favorite(true), Some((1, 0))),
+            (favorite(true), None),
+            (favorite(false), Some((0, 0))),
+            (favorite(false), None),
+            (favorite(true), Some((1, 0))),
+            (comment.clone(), Some((1, 1))),
+            (comment, None),
         ] {
             let endpoint = if payload.get("isFavorite").is_some() {
                 "/api/v1/favorites"
@@ -1723,34 +1956,48 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::OK);
-        }
-
-        async fn counts(app: Router) -> (i64, i64) {
             let response = app
-                .oneshot(
-                    Request::builder()
-                        .uri("/api/v1/cloud/videos")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
+                .clone()
+                .oneshot(list(tag.to_str().unwrap()))
                 .await
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let json: serde_json::Value =
-                serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
-                    .unwrap();
-            (
-                json["items"][0]["favoriteCount"].as_i64().unwrap(),
-                json["items"][0]["commentCount"].as_i64().unwrap(),
-            )
+            assert_cloud_cache(&response, "private, no-cache");
+            if let Some((favorites, comments)) = expected {
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_ne!(tag, response.headers()[ETAG]);
+                tag = response.headers()[ETAG].clone();
+                let body: serde_json::Value = serde_json::from_slice(
+                    &response.into_body().collect().await.unwrap().to_bytes(),
+                )
+                .unwrap();
+                assert_eq!(body["items"][0]["favoriteCount"], favorites);
+                assert_eq!(body["items"][0]["commentCount"], comments);
+            } else {
+                assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+                assert_eq!(response.headers()[ETAG], tag);
+            }
         }
-
-        assert_eq!(counts(app.clone()).await, (1, 1));
         crate::auth::open_connection(&root.path().join("auth.db"))
             .unwrap()
             .execute_batch("DROP TABLE comments")
             .unwrap();
-        assert_eq!(counts(app).await, (0, 0));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/cloud/videos")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_cloud_cache(&response, "no-store");
+        assert!(!response.headers().contains_key(ETAG));
+        let body: serde_json::Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body["items"][0]["favoriteCount"], 0);
+        assert_eq!(body["items"][0]["commentCount"], 0);
     }
 
     #[tokio::test]
