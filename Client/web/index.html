@@ -1,10 +1,11 @@
 <!DOCTYPE html>
-<html>
+<html lang="zh-CN">
 <head>
   <!-- 构建时由 Flutter 的 base-href 参数替换。 -->
   <base href="$FLUTTER_BASE_HREF">
 
   <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta content="IE=Edge" http-equiv="X-UA-Compatible">
   <meta name="description" content="菠萝乐园儿童内容应用">
   <meta name="theme-color" content="#FFF8EA">
@@ -20,8 +21,122 @@
 
   <title>菠萝乐园</title>
   <link rel="manifest" href="manifest.json">
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background-color: #FFF8EA;
+      overflow: hidden;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB",
+        "Microsoft YaHei", sans-serif;
+    }
+
+    #bobo-boot-splash {
+      position: fixed;
+      inset: 0;
+      z-index: 9999;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      background: radial-gradient(circle at 50% 32%, #FFFDF5 0%, #FFF6E0 62%, #FFEFCE 100%);
+      color: #5A3B12;
+      transition: opacity 0.2s ease-out;
+    }
+
+    #bobo-boot-splash.bobo-boot-hidden {
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    .bobo-boot-badge {
+      width: 72px;
+      height: 72px;
+      border-radius: 22px;
+      background: linear-gradient(145deg, #FFD36B 0%, #F5A623 100%);
+      box-shadow: 0 12px 28px rgba(245, 166, 35, 0.24);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .bobo-boot-title {
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: 1px;
+    }
+
+    .bobo-boot-sub {
+      font-size: 13px;
+      color: #8C6A3A;
+    }
+
+    .bobo-boot-bar {
+      width: 132px;
+      height: 4px;
+      border-radius: 999px;
+      background: rgba(245, 166, 35, 0.22);
+      overflow: hidden;
+      margin-top: 4px;
+    }
+
+    .bobo-boot-bar::after {
+      content: "";
+      display: block;
+      width: 48%;
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #F6B93B, #E67E22);
+      animation: bobo-boot-slide 1.15s ease-in-out infinite;
+    }
+
+    @keyframes bobo-boot-slide {
+      0% { transform: translateX(-110%); }
+      100% { transform: translateX(240%); }
+    }
+  </style>
 </head>
 <body>
+  <!-- 首帧渲染前的零白屏过渡，在 Flutter 首帧绘制完成后自动淡出移除。 -->
+  <div id="bobo-boot-splash" aria-label="正在加载菠萝乐园">
+    <div class="bobo-boot-badge" aria-hidden="true">
+      <svg width="38" height="38" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <path d="M32 7C29 12 27 16 28 21C31 18 33 18 36 21C37 16 35 12 32 7Z" fill="#4CAF50"/>
+        <path d="M21 12C21 16 23 19 27 21C26 17 24 14 21 12Z" fill="#66BB6A"/>
+        <path d="M43 12C40 14 38 17 37 21C41 19 43 16 43 12Z" fill="#66BB6A"/>
+        <rect x="17" y="21" width="30" height="35" rx="15" fill="#FFF8E1"/>
+        <path d="M22 30L42 46M42 30L22 46" stroke="#F5A623" stroke-width="3" stroke-linecap="round" opacity="0.65"/>
+      </svg>
+    </div>
+    <div class="bobo-boot-title">菠萝乐园</div>
+    <div class="bobo-boot-sub">精彩内容准备中…</div>
+    <div class="bobo-boot-bar"></div>
+  </div>
+  <script>
+    (function () {
+      var removed = false;
+      function dismissSplash() {
+        if (removed) return;
+        removed = true;
+        var el = document.getElementById('bobo-boot-splash');
+        if (!el) return;
+        el.classList.add('bobo-boot-hidden');
+        setTimeout(function () {
+          if (el && el.parentNode) el.parentNode.removeChild(el);
+        }, 220);
+      }
+      window.addEventListener('flutter-first-frame', dismissSplash, { once: true });
+      // 兜底防止极端环境未派发首帧事件导致启动层常驻。
+      setTimeout(function () {
+        if (document.querySelector('flutter-view, flt-glass-pane')) {
+          dismissSplash();
+        }
+      }, 8000);
+    })();
+  </script>
   <!-- Flutter Web 启动入口。 -->
   <script src="flutter_bootstrap.js" async></script>
 </body>

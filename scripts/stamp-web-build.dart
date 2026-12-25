@@ -158,8 +158,13 @@ void main(List<String> arguments) {
   indexFile.writeAsStringSync(stampedIndex);
   bootstrapFile.writeAsStringSync(stampedBootstrap);
   serviceWorkerFile.writeAsStringSync(stampedServiceWorker);
+  final compressedCount = _precompressStaticArtifacts(
+    buildDirectory,
+    stampedMainArtifacts.values,
+  );
   stdout.writeln('Web 构建版本文件生成完成：${stampedMainArtifacts.values.join(', ')}');
   stdout.writeln('Flutter 静态资源版本目录：${assetBase}assets/');
+  stdout.writeln('已生成预压缩 .gz 静态文件：$compressedCount 个');
 }
 
 String? _stampMainArtifact({
@@ -200,6 +205,10 @@ String? _stampMainArtifact({
   for (final file in existingStampedFiles) {
     if (file.path != sourceFile.path && file.existsSync()) {
       file.deleteSync();
+      final gz = File('${file.path}.gz');
+      if (gz.existsSync()) {
+        gz.deleteSync();
+      }
     }
   }
   if (sourceFile.path != stampedFile.path) {
@@ -207,8 +216,48 @@ String? _stampMainArtifact({
       stampedFile.deleteSync();
     }
     sourceFile.renameSync(stampedFile.path);
+    final oldGz = File('${sourceFile.path}.gz');
+    if (oldGz.existsSync()) {
+      oldGz.deleteSync();
+    }
   }
   return stampedName;
+}
+
+int _precompressStaticArtifacts(
+  Directory buildDirectory,
+  Iterable<String> stampedMainNames,
+) {
+  final codec = GZipCodec(level: 9);
+  final candidates = <File>[
+    for (final name in stampedMainNames)
+      File('${buildDirectory.path}${Platform.pathSeparator}$name'),
+    File('${buildDirectory.path}${Platform.pathSeparator}flutter_bootstrap.js'),
+  ];
+  final canvasKitDir = Directory(
+    '${buildDirectory.path}${Platform.pathSeparator}canvaskit',
+  );
+  if (canvasKitDir.existsSync()) {
+    for (final entity in canvasKitDir.listSync(recursive: true)) {
+      if (entity is! File) continue;
+      final lower = entity.path.toLowerCase();
+      if (lower.endsWith('.wasm') || lower.endsWith('.js') || lower.endsWith('.mjs')) {
+        candidates.add(entity);
+      }
+    }
+  }
+  var count = 0;
+  for (final file in candidates) {
+    if (!file.existsSync()) continue;
+    final raw = file.readAsBytesSync();
+    if (raw.length < 1024) continue;
+    final compressed = codec.encode(raw);
+    if (compressed.length < raw.length) {
+      File('${file.path}.gz').writeAsBytesSync(compressed, flush: true);
+      count += 1;
+    }
+  }
+  return count;
 }
 
 void _copyAssets(Directory source, Directory target) {
