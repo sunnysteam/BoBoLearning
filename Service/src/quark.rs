@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     env, fmt, fs, io,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -46,6 +47,7 @@ const MP4_PROBE_PREFIX_BYTES: u64 = 256 * 1024;
 const MAX_MP4_BOX_HOPS: usize = 16;
 const MP4_TRAILING_PROBE_BYTES: u64 = 128;
 const PARALLEL_STREAM_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
+const PARALLEL_STREAM_LEAD_IN_BYTES: u64 = 256 * 1024;
 const PARALLEL_STREAM_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 const PARALLEL_STREAM_CONCURRENCY: usize = 3;
 const GLOBAL_CHUNK_LIMIT: usize = 12;
@@ -657,12 +659,50 @@ impl QuarkCloud {
                 && let Some(plan) = sanitized
                 && stream_range_length(plan) >= PARALLEL_STREAM_THRESHOLD_BYTES
             {
-                return Ok(self.parallel_content_response(
-                    id,
-                    plan,
-                    playable_size,
-                    video_content_type(&entry.item.file_name),
-                ));
+                let (start, end, status, content_range) = stream_metadata(plan, playable_size);
+                let lead_end = start
+                    .saturating_add(PARALLEL_STREAM_LEAD_IN_BYTES - 1)
+                    .min(end);
+                let lead_range = ByteRange {
+                    start,
+                    end: lead_end,
+                };
+                let lead_len = lead_end - start + 1;
+                let lead_header = format!("bytes={start}-{lead_end}");
+                let response = self
+                    .send_media_request(Method::GET, url.clone(), Some(&lead_header))
+                    .await?;
+                let valid_lead = response.status() == StatusCode::PARTIAL_CONTENT
+                    && response_range(&response) == Some(lead_range)
+                    && response.content_length().is_none_or(|len| len == lead_len);
+                if attempt == 0 && (!valid_lead || is_stale_media_status(response.status())) {
+                    drop(response);
+                    self.invalidate_download_url_if_matches(id, &url).await;
+                    url = self.resolve_download_url(id, false).await?;
+                    continue;
+                }
+                if !valid_lead {
+                    return Err(QuarkCloudError::Unavailable);
+                }
+                let content_type = response
+                    .headers()
+                    .get(CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned)
+                    .or_else(|| video_content_type(&entry.item.file_name));
+                return Ok(CloudContentResponse::Streamed {
+                    stream: self.lead_in_then_parallel_stream(
+                        id.to_owned(),
+                        response,
+                        lead_len,
+                        lead_end + 1,
+                        end,
+                    ),
+                    status,
+                    content_length: end - start + 1,
+                    content_range,
+                    content_type,
+                });
             }
             let upstream_method = if matches!(sanitized, Some(SanitizedRange::Unsatisfiable)) {
                 Method::HEAD
@@ -722,6 +762,7 @@ impl QuarkCloud {
         Err(QuarkCloudError::Unavailable)
     }
 
+    #[cfg(test)]
     fn parallel_content_response(
         &self,
         id: &str,
@@ -730,9 +771,23 @@ impl QuarkCloud {
         content_type: Option<String>,
     ) -> CloudContentResponse {
         let (start, end, status, content_range) = stream_metadata(range, total_size);
+        CloudContentResponse::Streamed {
+            stream: self.parallel_chunks_stream(id.to_owned(), start, end),
+            status,
+            content_length: end - start + 1,
+            content_range,
+            content_type,
+        }
+    }
+
+    fn parallel_chunks_stream(
+        &self,
+        id: String,
+        start: u64,
+        end: u64,
+    ) -> Pin<Box<dyn futures_util::Stream<Item = io::Result<Bytes>> + Send>> {
         let chunks = split_byte_range(start, end, PARALLEL_STREAM_CHUNK_BYTES);
         let cloud = self.clone();
-        let id = id.to_owned();
         let stream = stream::iter(chunks)
             .map(move |chunk| {
                 let cloud = cloud.clone();
@@ -752,13 +807,58 @@ impl QuarkCloud {
             .buffered(PARALLEL_STREAM_CONCURRENCY)
             // 排队等待按序交付的分片也占用全局预算。
             .map(|result: io::Result<_>| result.map(|(bytes, _permit)| bytes));
-        CloudContentResponse::Streamed {
-            stream: Box::pin(stream),
-            status,
-            content_length: end - start + 1,
-            content_range,
-            content_type,
+        Box::pin(stream)
+    }
+
+    /// 先零缓冲流式透传首段 256 KiB，客户端真正消费完首段后才惰性启动 3×4 MiB 并发预取：
+    /// 既消除首字节等待 4 MiB 攒包的延迟，又避免尾部 `moov` 探测或 `preload=metadata`
+    /// 提前取消时把 12 MiB 废弃数据灌爆隧道/带宽。
+    fn lead_in_then_parallel_stream(
+        &self,
+        id: String,
+        lead_response: Response,
+        lead_len: u64,
+        tail_start: u64,
+        tail_end: u64,
+    ) -> Pin<Box<dyn futures_util::Stream<Item = io::Result<Bytes>> + Send + 'static>> {
+        type ByteStream = Pin<Box<dyn futures_util::Stream<Item = io::Result<Bytes>> + Send>>;
+        enum Phase {
+            Lead {
+                stream: ByteStream,
+                tail: Option<(QuarkCloud, String, u64, u64)>,
+            },
+            Tail(ByteStream),
+            Done,
         }
+        let initial = Phase::Lead {
+            stream: Box::pin(bounded_media_stream(lead_response, lead_len)),
+            tail: (tail_start <= tail_end).then(|| (self.clone(), id, tail_start, tail_end)),
+        };
+        Box::pin(stream::unfold(initial, |mut phase| async move {
+            loop {
+                match &mut phase {
+                    Phase::Lead { stream, tail } => match stream.next().await {
+                        Some(Ok(bytes)) => return Some((Ok(bytes), phase)),
+                        Some(Err(err)) => {
+                            *tail = None;
+                            return Some((Err(err), Phase::Done));
+                        }
+                        None => match tail.take() {
+                            Some((cloud, id, start, end)) => {
+                                phase = Phase::Tail(cloud.parallel_chunks_stream(id, start, end));
+                            }
+                            None => return None,
+                        },
+                    },
+                    Phase::Tail(stream) => match stream.next().await {
+                        Some(Ok(bytes)) => return Some((Ok(bytes), phase)),
+                        Some(Err(err)) => return Some((Err(err), Phase::Done)),
+                        None => return None,
+                    },
+                    Phase::Done => return None,
+                }
+            }
+        }))
     }
 
     async fn fetch_parallel_chunk(&self, id: &str, range: ByteRange) -> io::Result<Bytes> {
@@ -3984,7 +4084,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 大视频_range_通过三个并发分片按序返回() {
+    async fn 大视频_range_首段零缓冲直出后无缝衔接并发分片() {
         let (mock, server) = start_mock_quark().await;
         let directory = tempdir().unwrap();
         let cloud = mock_cloud(&mock, &directory.path().join("cookie.txt")).await;
@@ -4001,24 +4101,51 @@ mod tests {
                 content_range,
                 ..
             } => (stream, status, content_length, content_range),
-            _ => panic!("大 Range 应启用并发分片"),
+            _ => panic!("大 Range 应启用流式并发分片"),
         };
         let mut received = 0usize;
-        let mut chunk_count = 0usize;
         while let Some(chunk) = stream.next().await {
             received += chunk.unwrap().len();
-            chunk_count += 1;
         }
 
         assert_eq!(status, StatusCode::PARTIAL_CONTENT);
         assert_eq!(length, 9 * 1024 * 1024);
         assert_eq!(content_range.as_deref(), Some("bytes 0-9437183/9437184"));
         assert_eq!(received, 9 * 1024 * 1024);
-        assert_eq!(chunk_count, 3);
         let ranges = mock.media_ranges.lock().unwrap();
-        assert!(ranges.contains(&"bytes=0-4194303".to_owned()));
-        assert!(ranges.contains(&"bytes=4194304-8388607".to_owned()));
-        assert!(ranges.contains(&"bytes=8388608-9437183".to_owned()));
+        assert_eq!(ranges[0], "bytes=0-262143");
+        assert!(ranges.contains(&"bytes=262144-4456447".to_owned()));
+        assert!(ranges.contains(&"bytes=4456448-8650751".to_owned()));
+        assert!(ranges.contains(&"bytes=8650752-9437183".to_owned()));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn 大视频首段未读完即断开时不触发后续并发分片() {
+        let (mock, server) = start_mock_quark().await;
+        let directory = tempdir().unwrap();
+        let cloud = mock_cloud(&mock, &directory.path().join("cookie.txt")).await;
+
+        let content = cloud
+            .proxy_content("video", Method::GET, Some("bytes=0-9437183"))
+            .await
+            .unwrap();
+        let mut stream = match content {
+            CloudContentResponse::Streamed { stream, .. } => stream,
+            _ => panic!("大 Range 应返回流式响应"),
+        };
+        let first = stream.next().await.unwrap().unwrap();
+        assert!(!first.is_empty());
+        // 模拟尾部 moov 探测或 preload=metadata 读完开头后立刻断开连接。
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let ranges = mock.media_ranges.lock().unwrap();
+        // 首次冷启动包含一次 256 KiB MP4 探测与一次 256 KiB 首段直出，绝不触发后续 4 MiB 并发分片。
+        assert_eq!(
+            *ranges,
+            vec!["bytes=0-262143".to_owned(), "bytes=0-262143".to_owned()]
+        );
         server.abort();
     }
 
